@@ -1,0 +1,343 @@
+"""Хранилище: документы, журнал действий, пользователи, настройки."""
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime
+
+from . import config
+
+_lock = threading.RLock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS documents (
+    id          INTEGER PRIMARY KEY,
+    kind        TEXT NOT NULL DEFAULT 'unknown',
+    status      TEXT NOT NULL DEFAULT 'new',
+    source      TEXT NOT NULL DEFAULT 'upload',   -- upload / email / api / manual
+    sender      TEXT DEFAULT '',                  -- e-mail отправителя
+    subject     TEXT DEFAULT '',
+    message_id  TEXT DEFAULT '',                  -- Message-ID входящего письма
+    file_name   TEXT DEFAULT '',
+    file_path   TEXT DEFAULT '',
+    mime        TEXT DEFAULT '',
+    text        TEXT DEFAULT '',                  -- извлечённый текст
+    extra_text  TEXT DEFAULT '',                  -- тело письма, ответы на уточнения
+    data        TEXT DEFAULT '{}',                -- распознанные поля (JSON)
+    issues      TEXT DEFAULT '[]',                -- замечания проверки (JSON)
+    ai_raw      TEXT DEFAULT '',
+    onec        TEXT DEFAULT '[]',                -- созданные в 1С объекты (JSON)
+    error       TEXT DEFAULT '',
+    created_by  TEXT DEFAULT '',
+    approved_by TEXT DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_doc_status ON documents(status);
+CREATE TABLE IF NOT EXISTS events (
+    id      INTEGER PRIMARY KEY,
+    doc_id  INTEGER,
+    ts      TEXT NOT NULL,
+    who     TEXT DEFAULT '',
+    action  TEXT NOT NULL,
+    details TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ev_doc ON events(doc_id);
+CREATE TABLE IF NOT EXISTS mail_sent (
+    message_id TEXT PRIMARY KEY,
+    doc_id     INTEGER NOT NULL,
+    ts         TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY,
+    name     TEXT DEFAULT '',
+    role     TEXT NOT NULL DEFAULT 'operator',   -- admin / operator
+    pw_hash  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+class UserError(Exception):
+    """Ошибка, которую можно показать пользователю как есть."""
+
+
+def now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+@contextmanager
+def connect():
+    with _lock:
+        con = sqlite3.connect(config.DB_PATH)
+        con.row_factory = sqlite3.Row
+        try:
+            yield con
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+
+def init() -> str | None:
+    """Создаёт таблицы и администратора. Возвращает сгенерированный пароль (если создан)."""
+    with connect() as con:
+        con.executescript(SCHEMA)
+        if con.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
+            return None
+    password = config.ADMIN_PASSWORD or secrets.token_urlsafe(8)
+    add_user(config.ADMIN_USER, password, "admin", "Администратор")
+    if not config.ADMIN_PASSWORD:
+        (config.DATA_DIR / "ПАРОЛЬ.txt").write_text(
+            f"Логин: {config.ADMIN_USER}\nПароль: {password}\n"
+            "Смените пароль: Настройки → Пользователи. Потом удалите этот файл.\n", encoding="utf-8")
+        return password
+    return None
+
+
+# ---------- настройки ----------
+
+DEFAULT_SETTINGS = {
+    "company": {"name": "", "bin": "", "iik": "", "bik": "", "bank": "", "kbe": "17",
+                "address": "", "phone": "", "director": "", "accountant": "", "vat_payer": True},
+    "ai": {"provider": "ollama", "url": "http://127.0.0.1:11434", "model": "qwen2.5:7b",
+           "vision_model": "qwen2.5vl:7b", "api_key": "", "timeout": 300},
+    "mail": {"enabled": False, "imap_host": "", "imap_port": 993, "imap_user": "", "imap_password": "",
+             "imap_folder": "INBOX", "smtp_host": "", "smtp_port": 465, "smtp_user": "",
+             "smtp_password": "", "from_name": "Бухгалтерия", "poll_minutes": 2,
+             "auto_clarify": False, "allowed_senders": ""},
+    "onec": {"enabled": False, "url": "", "user": "", "password": "", "organization_bin": "",
+             "sync_minutes": 5},
+    "rules": {"default_vat": 16, "knp_default": "710", "invoice_due_days": 5,
+              "invoice_prefix": "", "invoice_next": 1, "auto_approve": False},
+    "api_token": "",
+}
+
+
+def get_setting(key: str):
+    with connect() as con:
+        row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    default = DEFAULT_SETTINGS.get(key)
+    if not row:
+        return json.loads(json.dumps(default))
+    value = json.loads(row["value"])
+    if isinstance(default, dict) and isinstance(value, dict):
+        return {**default, **value}
+    return value
+
+
+def set_setting(key: str, value) -> None:
+    with connect() as con:
+        con.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(value, ensure_ascii=False)))
+
+
+def get_mapping() -> dict:
+    with connect() as con:
+        row = con.execute("SELECT value FROM settings WHERE key='mapping'").fetchone()
+    if row:
+        return json.loads(row["value"])
+    return json.loads(config.DEFAULT_MAPPING.read_text(encoding="utf-8"))
+
+
+def next_invoice_number() -> str:
+    with _lock:
+        rules = get_setting("rules")
+        n = int(rules.get("invoice_next") or 1)
+        rules["invoice_next"] = n + 1
+        set_setting("rules", rules)
+    return f"{rules.get('invoice_prefix') or ''}{n}"
+
+
+# ---------- пользователи ----------
+
+def _hash(password: str, salt: bytes) -> str:
+    return salt.hex() + "$" + hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000).hex()
+
+
+def add_user(username: str, password: str, role: str = "operator", name: str = "") -> None:
+    username = username.strip().lower()
+    if not username:
+        raise UserError("Укажите логин")
+    if len(password) < 6:
+        raise UserError("Пароль должен быть не короче 6 символов")
+    if role not in ("admin", "operator"):
+        raise UserError("Роль: admin или operator")
+    with connect() as con:
+        con.execute(
+            "INSERT INTO users(username,name,role,pw_hash) VALUES(?,?,?,?) "
+            "ON CONFLICT(username) DO UPDATE SET name=excluded.name, role=excluded.role, pw_hash=excluded.pw_hash",
+            (username, name, role, _hash(password, secrets.token_bytes(16))))
+
+
+def check_user(username: str, password: str) -> dict | None:
+    with connect() as con:
+        row = con.execute("SELECT * FROM users WHERE username=?", (username.strip().lower(),)).fetchone()
+    if not row:
+        _hash(password, b"x" * 16)  # одинаковое время ответа
+        return None
+    salt = bytes.fromhex(row["pw_hash"].split("$")[0])
+    if hmac.compare_digest(_hash(password, salt), row["pw_hash"]):
+        return {"username": row["username"], "name": row["name"], "role": row["role"]}
+    return None
+
+
+def list_users() -> list[dict]:
+    with connect() as con:
+        return [dict(username=r["username"], name=r["name"], role=r["role"])
+                for r in con.execute("SELECT * FROM users ORDER BY username")]
+
+
+def delete_user(username: str) -> None:
+    with connect() as con:
+        admins = con.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND username<>?",
+                             (username,)).fetchone()[0]
+        if not admins:
+            raise UserError("Нельзя удалить последнего администратора")
+        con.execute("DELETE FROM users WHERE username=?", (username,))
+
+
+# ---------- документы ----------
+
+JSON_FIELDS = ("data", "issues", "onec")
+
+
+def _row(row) -> dict:
+    d = dict(row)
+    for k in JSON_FIELDS:
+        d[k] = json.loads(d[k] or ("{}" if k == "data" else "[]"))
+    return d
+
+
+def create_document(**fields) -> int:
+    ts = now()
+    fields.setdefault("created_at", ts)
+    fields.setdefault("updated_at", ts)
+    for k in JSON_FIELDS:
+        if k in fields and not isinstance(fields[k], str):
+            fields[k] = json.dumps(fields[k], ensure_ascii=False)
+    cols = ",".join(fields)
+    with connect() as con:
+        cur = con.execute(f"INSERT INTO documents({cols}) VALUES ({','.join('?' * len(fields))})",
+                          list(fields.values()))
+        return cur.lastrowid
+
+
+def update_document(doc_id: int, **fields) -> None:
+    fields["updated_at"] = now()
+    for k in JSON_FIELDS:
+        if k in fields and not isinstance(fields[k], str):
+            fields[k] = json.dumps(fields[k], ensure_ascii=False)
+    sets = ",".join(f"{k}=?" for k in fields)
+    with connect() as con:
+        con.execute(f"UPDATE documents SET {sets} WHERE id=?", [*fields.values(), doc_id])
+
+
+def get_document(doc_id: int) -> dict | None:
+    with connect() as con:
+        row = con.execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone()
+    return _row(row) if row else None
+
+
+def list_documents(status: str = "", kind: str = "", q: str = "", limit: int = 300) -> list[dict]:
+    sql, args = "SELECT * FROM documents WHERE 1=1", []
+    if status:
+        sql += f" AND status IN ({','.join('?' * len(status.split(',')))})"
+        args += status.split(",")
+    if kind:
+        sql += " AND kind=?"
+        args.append(kind)
+    if q:
+        sql += " AND (data LIKE ? OR file_name LIKE ? OR sender LIKE ? OR subject LIKE ?)"
+        args += [f"%{q}%"] * 4
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(limit)
+    with connect() as con:
+        rows = con.execute(sql, args).fetchall()
+    out = []
+    for r in rows:
+        d = _row(r)
+        d.pop("text", None)
+        d.pop("ai_raw", None)
+        out.append(d)
+    return out
+
+
+def counts() -> dict:
+    with connect() as con:
+        return {r["status"]: r["n"] for r in con.execute(
+            "SELECT status, COUNT(*) n FROM documents GROUP BY status")}
+
+
+def take_next(status: str) -> dict | None:
+    """Берёт один документ в работу (атомарно)."""
+    with connect() as con:
+        row = con.execute("SELECT * FROM documents WHERE status=? ORDER BY id LIMIT 1",
+                          (status,)).fetchone()
+        if not row:
+            return None
+        con.execute("UPDATE documents SET status='processing', updated_at=? WHERE id=?",
+                    (now(), row["id"]))
+    return _row(row)
+
+
+def find_duplicates(doc_id: int, bin_: str, number: str, date: str, total: float) -> list[int]:
+    if not (bin_ and number):
+        return []
+    with connect() as con:
+        rows = con.execute(
+            # дублем считается более поздний документ — сверяем только с ранними
+            "SELECT id, data FROM documents WHERE (id<? OR ?=0) AND status NOT IN ('rejected')", (doc_id, doc_id)
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = json.loads(r["data"] or "{}")
+        sides = {(d.get("seller") or {}).get("bin"), (d.get("buyer") or {}).get("bin")}
+        if (bin_ in sides and str(d.get("number", "")).strip() == number
+                and d.get("date") == date and abs(float(d.get("total") or 0) - float(total or 0)) < 0.01):
+            out.append(r["id"])
+    return out
+
+
+# ---------- журнал ----------
+
+def log(doc_id: int | None, action: str, details: str = "", who: str = "система") -> None:
+    with connect() as con:
+        con.execute("INSERT INTO events(doc_id,ts,who,action,details) VALUES(?,?,?,?,?)",
+                    (doc_id, now(), who, action, details[:4000]))
+
+
+def events(doc_id: int | None = None, limit: int = 200) -> list[dict]:
+    sql, args = "SELECT * FROM events", []
+    if doc_id:
+        sql += " WHERE doc_id=?"
+        args.append(doc_id)
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(limit)
+    with connect() as con:
+        return [dict(r) for r in con.execute(sql, args)]
+
+
+def remember_sent(message_id: str, doc_id: int) -> None:
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO mail_sent(message_id,doc_id,ts) VALUES(?,?,?)",
+                    (message_id, doc_id, now()))
+
+
+def doc_by_sent(message_ids: list[str]) -> int | None:
+    ids = [m for m in message_ids if m]
+    if not ids:
+        return None
+    with connect() as con:
+        row = con.execute(f"SELECT doc_id FROM mail_sent WHERE message_id IN ({','.join('?' * len(ids))})",
+                          ids).fetchone()
+    return row["doc_id"] if row else None

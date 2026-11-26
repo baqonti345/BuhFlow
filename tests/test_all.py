@@ -1,0 +1,317 @@
+"""Проверка всей цепочки без настоящих Ollama и 1С. Запуск: python -m pytest tests -q"""
+import os
+import tempfile
+from email.message import EmailMessage
+
+os.environ["BUH_DATA_DIR"] = tempfile.mkdtemp()
+os.environ["ADMIN_PASSWORD"] = "secret123"
+os.environ["BUH_WORKER"] = "0"
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import db, invoice_pdf, kz, llm, mail, onec, pipeline, validate, worker  # noqa: E402
+from app.web import app  # noqa: E402
+from tests.fake1c import Fake1C  # noqa: E402
+
+
+def make_bin(prefix11: str) -> str:
+    """Дописывает контрольный разряд к 11 цифрам (для тестовых БИН)."""
+    for d in "0123456789":
+        if kz.check_bin(prefix11 + d):
+            return prefix11 + d
+    return make_bin(str(int(prefix11) + 1).zfill(11))
+
+
+OUR_BIN = make_bin("19054001234")
+SUPPLIER_BIN = make_bin("08014000555")
+CLIENT_BIN = make_bin("21084002222")
+IIK = "KZ86125KZT5004100100"
+
+client = TestClient(app)
+client.__enter__()
+
+
+def login():
+    r = client.post("/api/login", json={"username": "admin", "password": "secret123"})
+    assert r.status_code == 200
+
+
+def run_worker():
+    """Один проход фоновой обработки."""
+    worker.tick()
+
+
+# ---------- реквизиты ----------
+
+def test_kz_checks():
+    assert kz.check_bin(OUR_BIN) and not kz.check_bin(OUR_BIN[:-1] + str((int(OUR_BIN[-1]) + 1) % 10))
+    assert kz.check_iik(IIK) and kz.check_iik("kz86 125K ZT50 0410 0100")
+    assert not kz.check_iik("KZ86125KZT5004100101")
+    assert kz.check_bik("HSBKKZKX") and not kz.check_bik("123")
+    assert kz.amount_in_words(1234.5) == "Одна тысяча двести тридцать четыре тенге 50 тиын"
+    assert kz.amount_in_words(2_000_001) == "Два миллиона один тенге 00 тиын"
+    assert kz.amount_in_words(11) == "Одиннадцать тенге 00 тиын"
+
+
+def test_setup_company():
+    login()
+    r = client.put("/api/settings/company", json={"name": "ТОО «Наша»", "bin": OUR_BIN, "iik": IIK,
+                                                   "bik": "HSBKKZKX", "bank": "Народный банк", "kbe": "17",
+                                                   "director": "Иванов И.И.", "vat_payer": True})
+    assert r.status_code == 200, r.text
+    bad = client.put("/api/settings/company", json={"bin": "123456789012"})
+    assert bad.status_code == 400
+
+
+# ---------- распознавание входящего счёта ----------
+
+SUPPLIER_INVOICE = {
+    "doc_type": "invoice", "number": "145", "date": "05.03.2026",
+    "seller": {"name": "ТОО «Поставщик»", "bin": SUPPLIER_BIN, "iik": IIK, "bik": "HSBKKZKX", "bank": "Halyk", "kbe": "17", "address": ""},
+    "buyer": {"name": "ТОО «Наша»", "bin": OUR_BIN, "iik": "", "bik": "", "bank": "", "kbe": "", "address": ""},
+    "lines": [{"name": "Бумага А4", "qty": 10, "unit": "пачка", "price": 2900, "amount": 29000},
+              {"name": "Доставка", "qty": 1, "unit": "услуга", "price": 5000, "amount": 5000}],
+    "total": "34 000,00", "vat_amount": 4689.66, "vat_rate": 16, "currency": "тенге",
+}
+
+
+def upload_pdf(name="schet.pdf") -> int:
+    pdf = invoice_pdf.build({**pipeline.recalc(_fake_data()), "number": "1", "date": "2026-03-05"},
+                            db.get_setting("company"))
+    r = client.post("/api/documents/upload", files=[("files", (name, pdf, "application/pdf"))])
+    assert r.status_code == 200, r.text
+    return r.json()["ids"][0]
+
+
+def _fake_data():
+    from app.schema import normalize
+    return normalize({"seller": {"name": "ТОО «Поставщик»", "bin": SUPPLIER_BIN, "iik": IIK, "bik": "HSBKKZKX"},
+                      "buyer": {"name": "ТОО «Наша»", "bin": OUR_BIN},
+                      "lines": [{"name": "Бумага А4", "qty": 10, "price": 2900}], "vat_rate": 16})
+
+
+def test_upload_and_recognize():
+    login()
+    llm.set_mock(SUPPLIER_INVOICE)
+    doc_id = upload_pdf()
+    run_worker()
+    doc = client.get(f"/api/documents/{doc_id}").json()
+    assert doc["status"] == "review", doc
+    assert doc["kind"] == "invoice_in"           # по БИН: мы покупатель
+    assert doc["data"]["date"] == "2026-03-05"   # дата приведена к формату
+    assert doc["data"]["total"] == 34000.0       # «34 000,00» → число
+    assert doc["data"]["currency"] == "KZT"
+    assert doc["data"]["knp"] == "710"           # КНП по умолчанию
+    assert "Бумага" in doc["text"]               # текст PDF извлечён
+    assert not validate.has_errors(doc["issues"]), doc["issues"]
+    llm.set_mock(None)
+
+
+def test_validation_catches_errors():
+    login()
+    bad = {**SUPPLIER_INVOICE, "number": "146", "seller": {**SUPPLIER_INVOICE["seller"], "bin": "123456789012", "iik": "KZ00"},
+           "total": 50000}
+    llm.set_mock(bad)
+    doc_id = upload_pdf("bad.pdf")
+    run_worker()
+    llm.set_mock(None)
+    doc = client.get(f"/api/documents/{doc_id}").json()
+    texts = " ".join(i["text"] for i in doc["issues"])
+    assert "БИН" in texts and "ИИК" in texts and "не сходится" in texts
+    r = client.post(f"/api/documents/{doc_id}/approve")
+    assert r.status_code == 400  # с ошибками одобрить нельзя
+
+
+def test_duplicate_detected():
+    login()
+    llm.set_mock(SUPPLIER_INVOICE)
+    doc_id = upload_pdf("dup.pdf")
+    run_worker()
+    llm.set_mock(None)
+    doc = client.get(f"/api/documents/{doc_id}").json()
+    assert any("дубль" in i["text"] for i in doc["issues"])
+
+
+def test_vat_old_rate_warning():
+    data = pipeline.recalc(_fake_data())
+    data["vat_rate"] = 12
+    data["date"] = "2026-02-01"
+    issues = validate.check(0, "invoice_in", data)
+    assert any("16%" in i["text"] for i in issues)
+
+
+# ---------- 1С ----------
+
+@pytest.fixture()
+def fake1c(monkeypatch):
+    fake = Fake1C()
+    transport = httpx.MockTransport(fake)
+    orig = onec.Client.__init__
+
+    def init(self, cfg=None, transport_=None):
+        orig(self, cfg, transport=transport)
+    monkeypatch.setattr(onec.Client, "__init__", init)
+    db.set_setting("onec", {"enabled": True, "url": "http://1c/buh", "user": "ai", "password": "x",
+                            "organization_key": fake.org})
+    yield fake
+    db.set_setting("onec", {"enabled": False})
+
+
+def test_onec_connection_and_mapping(fake1c):
+    r = onec.test_connection()
+    assert r["ok"] and r["organizations"][0]["name"] == "ТОО Наша"
+    notes = onec.check_mapping()
+    texts = " ".join(n["text"] for n in notes)
+    assert "Document_СчетФактураПолученный" in texts  # такого нет в «нашей» 1С — показано
+    assert "(необязательный)" in texts
+
+
+def test_approve_creates_unposted_payment_in_1c(fake1c):
+    login()
+    doc = db.list_documents(status="review", kind="invoice_in")[-1]
+    r = client.post(f"/api/documents/{doc['id']}/approve")
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["status"] == "sent", d.get("error")
+    # контрагент создан по БИН, платёжка — непроведённая
+    entities = [e for e, _ in fake1c.posts]
+    assert entities == ["Catalog_Контрагенты", "Document_ПлатежноеПоручениеИсходящее"]
+    body = fake1c.posts[-1][1]
+    assert body["Posted"] is False and body["СуммаДокумента"] == 34000.0
+    assert body["Организация_Key"] == fake1c.org
+    assert "Оплата по счёту № 145 от 05.03.2026" in body["НазначениеПлатежа"]
+    assert body["КодНазначенияПлатежа"] == "710"
+    # бухгалтер провёл в 1С → статус подтягивается
+    ref = d["onec"][0]["ref"]
+    fake1c.store["Document_ПлатежноеПоручениеИсходящее"][ref]["Posted"] = True
+    r = client.post(f"/api/documents/{doc['id']}/sync").json()
+    assert r["status"] == "posted"
+    # правка после создания в 1С запрещена
+    assert client.put(f"/api/documents/{doc['id']}", json={"data": {}}).status_code == 400
+
+
+def test_sf_in_with_lines_and_existing_counterparty(fake1c):
+    login()
+    cp = "11111111-1111-1111-1111-111111111111"
+    fake1c.store["Catalog_Контрагенты"][cp] = {"Ref_Key": cp, "Description": "ТОО «Поставщик»",
+                                               "ИдентификационныйКодЛичности": SUPPLIER_BIN, "DeletionMark": False}
+    sf = {**SUPPLIER_INVOICE, "doc_type": "sf", "number": "СФ-77", "esf_number": "ESF-123"}
+    r = client.post("/api/documents/manual", json={"kind": "sf_in", "data": sf}).json()
+    assert r["kind"] == "sf_in" and not validate.has_errors(r["issues"]), r["issues"]
+    d = client.post(f"/api/documents/{r['id']}/approve").json()
+    assert d["status"] == "sent", d.get("error")
+    entity, body = fake1c.posts[-1]
+    assert entity == "Document_ПоступлениеТоваровУслуг"
+    assert body["Контрагент_Key"] == cp                           # нашёлся по БИН, не создан заново
+    assert [l["Содержание"] for l in body["Услуги"]] == ["Бумага А4", "Доставка"]
+    assert body["Услуги"][0]["Номенклатура_Key"]                  # номенклатура создана
+    assert body["ДатаВходящегоДокумента"] == "2026-03-05T00:00:00"
+    titles = [o["title"] for o in d["onec"]]
+    assert titles[1] == "Счёт-фактура полученный" and d["onec"][1]["skipped"]  # нет в этой 1С — пропущен
+
+
+# ---------- счёт клиенту ----------
+
+def test_invoice_to_client_pdf():
+    login()
+    r = client.post("/api/documents/manual", json={"kind": "invoice_out", "data": {
+        "buyer": {"name": "ТОО «Клиент & Ко»", "bin": CLIENT_BIN},
+        "lines": [{"name": "Консультация", "qty": 2, "price": 50000}]}}).json()
+    assert r["data"]["seller"]["bin"] == OUR_BIN and r["data"]["seller"]["iik"] == IIK
+    assert r["data"]["total"] == 100000 and r["data"]["vat_amount"] == round(100000 * 16 / 116, 2)
+    assert r["data"]["number"] == "1"
+    assert not validate.has_errors(r["issues"]), r["issues"]
+    pdf = client.get(f"/api/documents/{r['id']}/invoice.pdf")
+    assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
+    from pypdf import PdfReader
+    from io import BytesIO
+    text = PdfReader(BytesIO(pdf.content)).pages[0].extract_text()
+    assert "Сто тысяч тенге 00 тиын" in text and "Клиент & Ко" in text
+
+
+# ---------- почта ----------
+
+def make_mail(subject, body, attachment=None, in_reply_to=None, sender="supplier@post.kz"):
+    m = EmailMessage()
+    m["From"] = f"Поставщик <{sender}>"
+    m["To"] = "buh@nasha.kz"
+    m["Subject"] = subject
+    m["Message-ID"] = "<abc123@post.kz>" if not in_reply_to else "<reply1@post.kz>"
+    if in_reply_to:
+        m["In-Reply-To"] = in_reply_to
+    m.set_content(body)
+    if attachment:
+        m.add_attachment(attachment[1], maintype="application", subtype="pdf", filename=attachment[0])
+    return m.as_bytes()
+
+
+def test_mail_with_attachment_and_clarification(monkeypatch):
+    sent = []
+    monkeypatch.setattr(mail, "send", lambda to, subject, body, doc_id=None, in_reply_to="", attachments=None:
+                        (sent.append((to, subject, body, in_reply_to)), db.remember_sent("<our1@nasha.kz>", doc_id))[1] or "<our1@nasha.kz>")
+    db.set_setting("mail", {**db.get_setting("mail"), "auto_clarify": True})
+    pdf = invoice_pdf.build({**pipeline.recalc(_fake_data()), "number": "9", "date": "2026-03-07"}, db.get_setting("company"))
+    ids = mail.handle_message(make_mail("Счёт на оплату", "Добрый день, во вложении счёт", ("Счет 9.pdf", pdf)))
+    assert len(ids) == 1
+    # ИИ не нашёл ИИК — должно уйти письмо-уточнение
+    no_iik = {**SUPPLIER_INVOICE, "number": "9", "date": "2026-03-07",
+              "seller": {**SUPPLIER_INVOICE["seller"], "iik": ""}}
+    llm.set_mock(no_iik)
+    run_worker()
+    doc = db.get_document(ids[0])
+    assert doc["status"] == "clarify", doc
+    assert sent and "ИИК" in sent[0][2] and sent[0][3] == "<abc123@post.kz>"
+    # поставщик ответил — ответ привязался к тому же документу
+    llm.set_mock({**no_iik, "seller": {**no_iik["seller"], "iik": IIK}})
+    again = mail.handle_message(make_mail("Re: Счёт на оплату", f"Наш ИИК {IIK}", in_reply_to="<our1@nasha.kz>"))
+    assert again == ids
+    run_worker()
+    llm.set_mock(None)
+    doc = db.get_document(ids[0])
+    assert doc["status"] == "review" and doc["data"]["seller"]["iik"] == IIK
+    assert "Ответ на уточнение" in doc["extra_text"]
+    db.set_setting("mail", {**db.get_setting("mail"), "auto_clarify": False})
+
+
+def test_mail_request_to_issue_invoice():
+    ids = mail.handle_message(make_mail("Прошу выставить счёт", "Выставьте счёт на ТОО Клиент, услуги 100 000 тг",
+                                        sender="client@client.kz"))
+    llm.set_mock({"doc_type": "request", "buyer": {"name": "ТОО «Клиент»", "bin": CLIENT_BIN},
+                  "lines": [{"name": "Услуги", "qty": 1, "unit": "усл", "price": 100000, "amount": 100000}],
+                  "seller": {}, "total": 100000, "vat_amount": 0, "vat_rate": None, "currency": "KZT", "number": "", "date": ""})
+    run_worker()
+    llm.set_mock(None)
+    doc = db.get_document(ids[0])
+    assert doc["kind"] == "invoice_out" and doc["data"]["seller"]["bin"] == OUR_BIN
+
+
+# ---------- прочее ----------
+
+def test_export_and_api_token():
+    login()
+    x = client.get("/api/export.xlsx")
+    assert x.status_code == 200 and x.content[:2] == b"PK"
+    tok = client.post("/api/settings/api-token").json()["token"]
+    anon = TestClient(app)
+    assert anon.post("/api/v1/documents", data={"data": "{}"}).status_code == 401
+    r = anon.post("/api/v1/documents", headers={"Authorization": f"Bearer {tok}"},
+                  data={"kind": "invoice_out", "data": '{"buyer":{"name":"ТОО Б","bin":"%s"},"lines":[{"name":"Услуга","qty":1,"price":5000}]}' % CLIENT_BIN})
+    assert r.status_code == 200, r.text
+    st = anon.get(f"/api/v1/documents/{r.json()['id']}", headers={"Authorization": f"Bearer {tok}"}).json()
+    assert st["kind"] == "invoice_out" and st["data"]["total"] == 5000
+
+
+def test_settings_hide_passwords_and_roles():
+    login()
+    client.put("/api/settings/mail", json={"imap_password": "topsecret"})
+    s = client.get("/api/settings").json()
+    assert s["mail"]["imap_password"] == "••••••"
+    client.put("/api/settings/mail", json={"imap_password": "••••••", "imap_host": "imap.x.kz"})
+    assert db.get_setting("mail")["imap_password"] == "topsecret"  # маска не затирает пароль
+    client.post("/api/users", json={"username": "aigul", "password": "buh12345", "role": "operator", "name": "Айгуль"})
+    op = TestClient(app)
+    op.post("/api/login", json={"username": "aigul", "password": "buh12345"})
+    assert op.get("/api/settings").status_code == 403
+    assert op.get("/api/documents").status_code == 200

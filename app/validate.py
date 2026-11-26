@@ -1,0 +1,99 @@
+"""Проверки документа: обязательные поля, реквизиты, арифметика, НДС, дубли.
+
+Проверки детерминированные — ИИ только заполняет поля, а правильность
+считает программа. Ошибки (error) не дают отправить документ в 1С,
+предупреждения (warning) — повод присмотреться.
+"""
+from . import db, kz
+from .schema import FIELD_NAMES, REQUIRED, get_path
+
+
+def _issue(level: str, field: str, text: str) -> dict:
+    return {"level": level, "field": field, "text": text}
+
+
+def missing_fields(kind: str, data: dict) -> list[str]:
+    out = []
+    for path in REQUIRED.get(kind, []):
+        val = get_path(data, path)
+        if val in (None, "", 0, 0.0, []):
+            out.append(path)
+    return out
+
+
+def check(doc_id: int, kind: str, data: dict) -> list[dict]:
+    issues: list[dict] = []
+    company = db.get_setting("company")
+
+    if kind == "unknown":
+        issues.append(_issue("error", "kind", "Не удалось определить вид документа — выберите вручную"))
+
+    for path in missing_fields(kind, data):
+        issues.append(_issue("error", path, f"Не заполнено: {FIELD_NAMES.get(path, path)}"))
+
+    # реквизиты сторон
+    for side, title in (("seller", "поставщика"), ("buyer", "покупателя")):
+        p = data.get(side) or {}
+        if p.get("bin") and not kz.check_bin(p["bin"]):
+            issues.append(_issue("error", f"{side}.bin", f"БИН/ИИН {title} {p['bin']} не проходит проверку контрольного разряда"))
+        if p.get("iik") and not kz.check_iik(p["iik"]):
+            issues.append(_issue("error", f"{side}.iik", f"ИИК {title} {p['iik']} некорректный (ожидается KZ + 18 символов)"))
+        if p.get("bik") and not kz.check_bik(p["bik"]):
+            issues.append(_issue("warning", f"{side}.bik", f"БИК {title} «{p['bik']}» нестандартный (ожидается 8 символов, например HSBKKZKX)"))
+        if p.get("kbe") and not kz.check_kbe(p["kbe"]):
+            issues.append(_issue("warning", f"{side}.kbe", f"КБе {title} «{p['kbe']}» нестандартный (две цифры, например 17)"))
+
+    # наша компания в документе
+    our = kz.digits(company.get("bin"))
+    if our:
+        sides = {data["seller"].get("bin"), data["buyer"].get("bin")}
+        if kind in ("invoice_in", "sf_in") and data["buyer"].get("bin") and data["buyer"]["bin"] != our:
+            issues.append(_issue("warning", "buyer.bin", "Покупатель в документе — не наша компания. Проверьте, нам ли выставлен документ"))
+        if kind in ("sf_out", "invoice_out") and data["seller"].get("bin") and data["seller"]["bin"] != our:
+            issues.append(_issue("warning", "seller.bin", "Продавец в документе — не наша компания"))
+        if our not in sides and kind != "invoice_out" and any(sides - {""}):
+            issues.append(_issue("warning", "kind", "БИН нашей компании не найден в документе"))
+
+    # арифметика по строкам
+    lines = data.get("lines") or []
+    for i, ln in enumerate(lines, 1):
+        calc = round(float(ln.get("qty") or 0) * float(ln.get("price") or 0), 2)
+        if ln.get("amount") and calc and abs(calc - float(ln["amount"])) > max(1.0, 0.005 * calc):
+            issues.append(_issue("warning", f"lines.{i - 1}.amount",
+                                 f"Строка {i}: {ln.get('qty')} × {ln.get('price')} = {calc}, а в документе {ln['amount']}"))
+    if lines and data.get("total"):
+        s = round(sum(float(l.get("amount") or 0) for l in lines), 2)
+        total = float(data["total"])
+        vat = float(data.get("vat_amount") or 0)
+        # итог совпадает с суммой строк, либо сумма строк без НДС + НДС
+        if abs(s - total) > 1 and abs(s + vat - total) > 1:
+            issues.append(_issue("error", "total", f"Сумма строк {s:,.2f} не сходится с итогом {total:,.2f}".replace(",", " ")))
+
+    # НДС
+    rate = data.get("vat_rate")
+    vat = float(data.get("vat_amount") or 0)
+    total = float(data.get("total") or 0)
+    if rate is not None and rate not in kz.VAT_RATES:
+        issues.append(_issue("warning", "vat_rate", f"Ставка НДС {rate}% нестандартная для Казахстана (16% с 2026 г.)"))
+    if rate and vat and total:
+        expected = round(total * rate / (100 + rate), 2)
+        expected_top = round((total - vat) * rate / 100, 2)
+        if abs(expected - vat) > 1 and abs(expected_top - vat) > 1:
+            issues.append(_issue("warning", "vat_amount", f"НДС {vat:,.2f} не соответствует ставке {rate:g}% (ожидалось ≈ {expected:,.2f})".replace(",", " ")))
+    if rate == 12 and str(data.get("date", "")) >= "2026-01-01":
+        issues.append(_issue("warning", "vat_rate", "Ставка 12% в документе 2026 года — с 01.01.2026 базовая ставка НДС 16%"))
+
+    # платёжные реквизиты
+    if data.get("knp") and not kz.check_knp(data["knp"]):
+        issues.append(_issue("warning", "knp", "КНП должен состоять из 3 цифр"))
+
+    # дубли
+    party = data["seller"]["bin"] if kind in ("invoice_in", "sf_in") else data["buyer"]["bin"]
+    dups = db.find_duplicates(doc_id, party, data.get("number", ""), data.get("date", ""), data.get("total", 0))
+    if dups:
+        issues.append(_issue("error", "number", "Похоже на дубль документа №" + ", №".join(map(str, dups))))
+    return issues
+
+
+def has_errors(issues: list[dict]) -> bool:
+    return any(i["level"] == "error" for i in issues)

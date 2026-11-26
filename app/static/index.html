@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BuhFlow</title>
+  <link rel="icon" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <aside id="nav">
+    <div class="logo">🧾 BuhFlow<small>ИИ-бухгалтер для 1С</small></div>
+    <button data-v="queue" class="active">На проверку <span class="cnt hot" id="c-review"></span></button>
+    <button data-v="all">Все документы</button>
+    <button data-v="clarify">Ждут уточнения <span class="cnt" id="c-clarify"></span></button>
+    <button data-v="errors">Ошибки <span class="cnt" id="c-error"></span></button>
+    <div class="sep"></div>
+    <button data-v="invoice">＋ Счёт клиенту</button>
+    <button data-v="manual">＋ Документ вручную</button>
+    <div class="sep"></div>
+    <button data-v="log">Журнал</button>
+    <button data-v="settings" id="navSettings">Настройки</button>
+    <div class="foot" id="who"></div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div class="modal-bg" id="modalBg"><div class="modal" id="modal"></div></div>
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

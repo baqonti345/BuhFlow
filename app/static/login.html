@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Вход — BuhFlow</title>
+  <link rel="icon" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <form class="card login" id="f">
+    <h1 style="margin-bottom:4px">🧾 BuhFlow</h1>
+    <p class="muted" style="margin-top:0">ИИ-бухгалтер для 1С</p>
+    <label class="f">Логин<input class="in" name="username" autocomplete="username" required></label><br>
+    <label class="f">Пароль<input class="in" name="password" type="password" autocomplete="current-password" required></label><br>
+    <button class="btn primary" style="width:100%">Войти</button>
+    <p id="err" style="color:var(--red)"></p>
+  </form>
+  <script>
+    document.getElementById('f').onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: fd.get('username'), password: fd.get('password') }) });
+      if (r.ok) location.href = '/';
+      else document.getElementById('err').textContent = (await r.json()).detail || 'Ошибка входа';
+    };
+  </script>
+</body>
+</html>

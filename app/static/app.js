@@ -1,0 +1,490 @@
+// ===== ИИ-бухгалтер: интерфейс =====
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = (x) => (Number(x) || 0).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const dateRu = (s) => (s && /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10).split('-').reverse().join('.') : s || '');
+
+let ME = null, VIEW = 'queue', REFRESH = null;
+
+async function api(path, opts = {}) {
+  const o = { headers: {}, ...opts };
+  if (o.body && !(o.body instanceof FormData) && typeof o.body !== 'string') {
+    o.headers['Content-Type'] = 'application/json';
+    o.body = JSON.stringify(o.body);
+  }
+  const r = await fetch(path, o);
+  if (r.status === 401) { location.href = '/login'; throw new Error('Нужно войти'); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(Array.isArray(data.detail) ? 'Проверьте заполнение полей' : data.detail || 'Ошибка ' + r.status);
+  return data;
+}
+function toast(msg, err = false) {
+  const t = $('#toast');
+  t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(t._h); t._h = setTimeout(() => (t.className = ''), err ? 5000 : 2500);
+}
+const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
+const badge = (st) => `<span class="badge st-${st}">${esc(ME.statuses[st] || st)}</span>`;
+
+function modal(html) { $('#modal').innerHTML = html; $('#modalBg').classList.add('open'); }
+function closeModal() { $('#modalBg').classList.remove('open'); }
+$('#modalBg').onclick = (e) => { if (e.target.id === 'modalBg') closeModal(); };
+
+// ---------- навигация ----------
+function go(view, arg) {
+  VIEW = view;
+  clearInterval(REFRESH);
+  $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === view));
+  const views = { queue: () => listView('review,approved', 'На проверку', true), all: () => listView('', 'Все документы', true),
+    clarify: () => listView('clarify', 'Ждут уточнения'), errors: () => listView('error', 'Ошибки'),
+    doc: () => docView(arg), invoice: newInvoice, manual: newManual, log: logView, settings: settingsView };
+  (views[view] || views.queue)();
+  window.scrollTo(0, 0);
+}
+$$('#nav button').forEach((b) => (b.onclick = () => go(b.dataset.v)));
+
+async function refreshCounts() {
+  try {
+    const c = await api('/api/counts');
+    for (const k of ['review', 'clarify', 'error']) $('#c-' + k).textContent = c[k] || '';
+    return c;
+  } catch (e) { return {}; }
+}
+
+// ---------- список ----------
+async function listView(status, title, withUpload = false) {
+  const main = $('#main');
+  main.innerHTML = `
+    <div class="top"><h1>${title}</h1><div class="grow"></div>
+      <input class="in" id="q" placeholder="Поиск: номер, БИН, контрагент" style="max-width:280px">
+      <a class="btn" href="/api/export.xlsx" title="Одобренные и отправленные документы для загрузки в 1С вручную">⬇ Excel для 1С</a>
+      <button class="btn" id="pollBtn">✉ Проверить почту</button>
+    </div>
+    ${!ME.company_set ? '<div class="banner">Укажите реквизиты вашей компании в <a href="#" id="toSettings">Настройках</a> — по БИН система понимает, где вы продавец, а где покупатель.</div>' : ''}
+    ${withUpload ? `<label class="drop" id="drop"><input type="file" id="files" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp,.xlsx,.docx,.txt">
+      📎 Перетащите сюда счета, счёт-фактуры или сканы (PDF, фото, Excel, Word) — или нажмите, чтобы выбрать</label>` : ''}
+    <div id="list"></div>`;
+  if ($('#toSettings')) $('#toSettings').onclick = (e) => { e.preventDefault(); go('settings'); };
+  $('#pollBtn').onclick = guard(async () => { const r = await api('/api/mail/poll', { method: 'POST' }); toast(`Писем обработано: ${r.messages}`); load(); });
+  if (withUpload) bindUpload(load);
+  let t; $('#q').oninput = () => { clearTimeout(t); t = setTimeout(load, 250); };
+  async function load() {
+    const docs = await api(`/api/documents?status=${status}&q=${encodeURIComponent($('#q')?.value || '')}`);
+    refreshCounts();
+    $('#list').innerHTML = docs.length ? `<table class="list"><thead><tr>
+      <th>#</th><th>Статус</th><th>Вид</th><th>Документ</th><th>Контрагент</th><th class="num">Сумма</th><th>Источник</th><th>Обновлён</th></tr></thead><tbody>
+      ${docs.map(row).join('')}</tbody></table>` : '<div class="empty">Документов нет</div>';
+    $$('#list tr[data-id]').forEach((tr) => (tr.onclick = () => go('doc', +tr.dataset.id)));
+  }
+  await guard(load)();
+  REFRESH = setInterval(() => { if (VIEW !== 'doc' && document.visibilityState === 'visible') guard(load)(); }, 5000);
+}
+
+function row(d) {
+  const data = d.data || {};
+  const party = ['invoice_in', 'sf_in'].includes(d.kind) ? data.seller : data.buyer;
+  const errs = (d.issues || []).filter((i) => i.level === 'error').length;
+  return `<tr data-id="${d.id}"><td class="muted">${d.id}</td>
+    <td>${badge(d.status)}${errs && ['review', 'error'].includes(d.status) ? `<div class="small" style="color:var(--red)">ошибок: ${errs}</div>` : ''}</td>
+    <td>${esc(ME.kinds[d.kind] || '')}</td>
+    <td>${data.number ? '№ ' + esc(data.number) : '<span class="muted">—</span>'} ${data.date ? '<span class="muted">от ' + dateRu(data.date) + '</span>' : ''}
+      <div class="small muted">${esc(d.file_name || d.subject || '')}</div></td>
+    <td>${esc(party?.name || '')}<div class="small muted">${esc(party?.bin || '')}</div></td>
+    <td class="num">${data.total ? money(data.total) : ''}</td>
+    <td class="small">${{ upload: 'Загрузка', email: '✉ ' + esc(d.sender), api: 'API', manual: 'Вручную' }[d.source] || d.source}</td>
+    <td class="small muted">${esc(d.updated_at.slice(5, 16))}</td></tr>`;
+}
+
+function bindUpload(after) {
+  const drop = $('#drop'), input = $('#files');
+  const send = guard(async (files) => {
+    if (!files.length) return;
+    const fd = new FormData();
+    [...files].forEach((f) => fd.append('files', f));
+    drop.textContent = 'Загружаю…';
+    const r = await api('/api/documents/upload', { method: 'POST', body: fd });
+    toast(`Загружено: ${r.ids.length}. ИИ распознаёт — документы появятся в очереди «На проверку»`);
+    go(VIEW);
+  });
+  input.onchange = () => send(input.files);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); send(e.dataTransfer.files); };
+}
+
+// ---------- карточка документа ----------
+const PARTY_FIELDS = [['name', 'Наименование', 'w2'], ['bin', 'БИН / ИИН'], ['kbe', 'КБе'], ['iik', 'ИИК (счёт)', 'w2'], ['bik', 'БИК'], ['bank', 'Банк'], ['address', 'Адрес', 'full']];
+
+async function docView(id) {
+  const d = await api('/api/documents/' + id).catch((e) => { toast(e.message, true); go('queue'); });
+  if (!d) return;
+  const data = d.data && Object.keys(d.data).length ? d.data : null;
+  const locked = ['sent', 'posted'].includes(d.status);
+  const issueByField = {};
+  (d.issues || []).forEach((i) => { if (!issueByField[i.field] || i.level === 'error') issueByField[i.field] = i.level; });
+  const cls = (f) => (issueByField[f] === 'error' ? 'err' : issueByField[f] === 'warning' ? 'warn' : '');
+  const fld = (path, label, value, extra = '', w = '') => `<label class="f ${cls(path)} ${w}">${label}<input class="in" data-f="${path}" value="${esc(value ?? '')}" ${extra} ${locked ? 'disabled' : ''}></label>`;
+
+  const preview = d.has_file
+    ? (/\.(png|jpe?g|webp|bmp|gif)$/i.test(d.file_name) ? `<img src="/api/documents/${id}/file">`
+      : /\.pdf$/i.test(d.file_name) ? `<iframe src="/api/documents/${id}/file"></iframe>`
+      : `<pre>Файл: ${esc(d.file_name)}\n\n${esc(d.text || '')}</pre>`)
+    : d.kind === 'invoice_out' && data ? `<iframe src="/api/documents/${id}/invoice.pdf?t=${Date.now()}"></iframe>`
+    : `<pre>${esc(d.text || d.extra_text || 'Нет файла')}</pre>`;
+
+  const kindSel = `<select class="in" id="kind" ${locked ? 'disabled' : ''}>${Object.entries(ME.kinds).map(([k, v]) => `<option value="${k}" ${k === d.kind ? 'selected' : ''}>${v}</option>`).join('')}</select>`;
+  const isSf = ['sf_in', 'sf_out'].includes(d.kind), isInv = ['invoice_in', 'invoice_out'].includes(d.kind);
+
+  $('#main').innerHTML = `
+  <div class="top"><button class="btn" id="back">← Назад</button><h1>Документ #${d.id}</h1>${badge(d.status)}<div class="grow"></div>
+    <span class="small muted">${esc(d.sender ? '✉ ' + d.sender : '')} ${esc(d.file_name || '')}</span></div>
+  <div class="doc">
+    <div class="preview">${preview}</div>
+    <div>
+      ${d.status === 'processing' || d.status === 'new' ? '<div class="banner">⏳ ИИ распознаёт документ… Страница обновится сама.</div>' : ''}
+      ${d.error ? `<div class="issue error"><b>Ошибка:</b> ${esc(d.error)}</div>` : ''}
+      <div class="issues">${(d.issues || []).map((i) => `<div class="issue ${i.level}">${i.level === 'error' ? '⛔' : '⚠️'} ${esc(i.text)}</div>`).join('')}
+        ${data && !(d.issues || []).length ? '<div class="issue ok">✅ Проверки пройдены</div>' : ''}</div>
+      ${(d.onec || []).map((o) => `<div class="onec-obj">1С: <b>${esc(o.title)}</b> ${o.skipped ? '— пропущен' : `№ ${esc(o.number || '—')} · ${o.posted ? '✅ проведён' : 'не проведён'}`}</div>`).join('')}
+      <div class="card">
+        <div class="grid">
+          <label class="f w2 ${cls('kind')}">Вид документа${kindSel}</label>
+          ${fld('number', 'Номер', data?.number)}
+          ${fld('date', 'Дата', data?.date, 'type="date"')}
+          ${isSf ? fld('turnover_date', 'Дата оборота', data?.turnover_date, 'type="date"') : ''}
+          ${isSf ? fld('esf_number', '№ ЭСФ', data?.esf_number) : ''}
+          ${isInv ? fld('due_date', 'Оплатить до', data?.due_date, 'type="date"') : ''}
+          ${fld('contract', 'Договор', data?.contract, '', 'w2')}
+        </div>
+      </div>
+      <div class="parties">
+        ${['seller', 'buyer'].map((side) => `<div class="party card" style="margin:0">
+          <h3>${side === 'seller' ? 'Продавец / поставщик' : 'Покупатель'}</h3>
+          <div class="grid">${PARTY_FIELDS.map(([k, l, w]) => fld(`${side}.${k}`, l, data?.[side]?.[k], k === 'name' && side === 'buyer' && d.kind === 'invoice_out' ? 'list="partyList"' : '', w || '')).join('')}</div>
+        </div>`).join('')}
+      </div><datalist id="partyList"></datalist>
+      <div class="card" style="margin-top:14px">
+        <h3>Товары и услуги</h3>
+        <table class="lines"><thead><tr><th style="width:44%">Наименование</th><th>Кол-во</th><th>Ед.</th><th>Цена</th><th>Сумма</th><th></th></tr></thead>
+        <tbody id="lines"></tbody></table>
+        ${locked ? '' : '<button class="btn sm" id="addLine" style="margin-top:6px">＋ строка</button>'}
+        <div class="grid" style="margin-top:12px">
+          <label class="f">Ставка НДС<select class="in" data-f="vat_rate" ${locked ? 'disabled' : ''}>
+            ${[['', 'Без НДС'], [16, '16%'], [12, '12% (до 2026)'], [10, '10%'], [5, '5%'], [0, '0%']].map(([v, l]) => `<option value="${v}" ${String(data?.vat_rate ?? '') === String(v) ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label class="f">&nbsp;<span class="check"><input type="checkbox" data-f="prices_include_vat" ${data?.prices_include_vat !== false ? 'checked' : ''} ${locked ? 'disabled' : ''}> цены с НДС</span></label>
+          ${fld('vat_amount', 'Сумма НДС', data?.vat_amount)}
+          ${fld('total', 'Итого к оплате', data?.total)}
+          ${fld('currency', 'Валюта', data?.currency || 'KZT')}
+          ${fld('knp', 'КНП', data?.knp)}
+          ${fld('purpose', 'Назначение платежа', data?.purpose, '', 'full')}
+          ${fld('notes', 'Примечание', data?.notes, '', 'full')}
+        </div>
+      </div>
+      <div class="actions" id="actions"></div>
+      <div class="card"><h3>История</h3><div class="hist">${d.events.map((e) => `<div><span class="t">${esc(e.ts.slice(5, 16))}</span><span><b>${esc(e.action)}</b> <span class="muted">${esc(e.who)}</span>${e.details ? '<br><span class="small muted" style="white-space:pre-wrap">' + esc(e.details) + '</span>' : ''}</span></div>`).join('')}</div></div>
+    </div>
+  </div>`;
+  $('#back').onclick = () => history.length > 1 ? go(VIEW_BEFORE || 'queue') : go('queue');
+
+  // строки
+  const lines = data?.lines?.length ? data.lines : [];
+  const tbody = $('#lines');
+  const lineRow = (l = {}) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><input data-l="name" value="${esc(l.name)}" ${locked ? 'disabled' : ''}></td>
+      <td><input data-l="qty" value="${esc(l.qty ?? 1)}" ${locked ? 'disabled' : ''}></td>
+      <td><input data-l="unit" value="${esc(l.unit || 'шт')}" ${locked ? 'disabled' : ''}></td>
+      <td><input data-l="price" value="${esc(l.price ?? '')}" ${locked ? 'disabled' : ''}></td>
+      <td><input data-l="amount" value="${esc(l.amount ?? '')}" ${locked ? 'disabled' : ''}></td>
+      <td>${locked ? '' : '<button class="x" title="Удалить">✕</button>'}</td>`;
+    if (!locked) {
+      tr.querySelector('.x').onclick = () => tr.remove();
+      const q = tr.querySelector('[data-l=qty]'), p = tr.querySelector('[data-l=price]'), a = tr.querySelector('[data-l=amount]');
+      const calc = () => { const v = parseFloat(String(q.value).replace(',', '.')) * parseFloat(String(p.value).replace(',', '.')); if (!isNaN(v)) a.value = Math.round(v * 100) / 100; };
+      q.oninput = p.oninput = calc;
+    }
+    tbody.appendChild(tr);
+  };
+  lines.forEach(lineRow);
+  if (!lines.length && !locked) lineRow();
+  if ($('#addLine')) $('#addLine').onclick = () => lineRow();
+
+  if (d.kind === 'invoice_out' && !locked) {
+    const parties = await api('/api/parties').catch(() => []);
+    $('#partyList').innerHTML = parties.map((p) => `<option value="${esc(p.name)}">${esc(p.bin)}</option>`).join('');
+    $('[data-f="buyer.name"]').onchange = (e) => {
+      const p = parties.find((x) => x.name === e.target.value);
+      if (p) Object.entries(p).forEach(([k, v]) => { const el = $(`[data-f="buyer.${k}"]`); if (el && v) el.value = v; });
+    };
+  }
+
+  // кнопки
+  const acts = [];
+  if (!locked) acts.push('<button class="btn" id="saveBtn">💾 Сохранить</button>');
+  if (['review', 'error', 'clarify', 'rejected'].includes(d.status) && data) acts.push(`<button class="btn green" id="approveBtn">✔ Одобрить${ME.onec_enabled ? ' и создать в 1С' : ''}</button>`);
+  if (d.status === 'approved' && ME.onec_enabled) acts.push('<button class="btn primary" id="send1cBtn">→ Создать в 1С</button>');
+  if (d.status === 'error' && (d.onec || []).length) acts.push('<button class="btn primary" id="send1cBtn">↻ Повторить отправку в 1С</button>');
+  if (d.status === 'sent') acts.push('<button class="btn" id="syncBtn">↻ Проверить проведение в 1С</button>');
+  if (d.kind === 'invoice_out' && data) acts.push(`<a class="btn" target="_blank" href="/api/documents/${id}/invoice.pdf">📄 PDF счёта</a>`, '<button class="btn" id="mailInvBtn">✉ Отправить клиенту</button>');
+  if (d.sender && !locked) acts.push('<button class="btn" id="clarifyBtn">✉ Запросить уточнение</button>');
+  if ((d.has_file || d.text) && !locked) acts.push('<button class="btn" id="reBtn">↻ Распознать заново</button>');
+  if (!locked && d.status !== 'rejected') acts.push('<button class="btn red" id="rejectBtn">Отклонить</button>');
+  $('#actions').innerHTML = acts.join('');
+
+  const collect = () => {
+    const out = { seller: {}, buyer: {}, lines: [] };
+    $$('[data-f]').forEach((el) => {
+      const path = el.dataset.f.split('.');
+      const v = el.type === 'checkbox' ? el.checked : el.value;
+      if (path.length === 2) out[path[0]][path[1]] = v; else out[path[0]] = v;
+    });
+    out.vat_rate = out.vat_rate === '' ? null : Number(out.vat_rate);
+    $$('#lines tr').forEach((tr) => {
+      const l = {}; $$('[data-l]', tr).forEach((i) => (l[i.dataset.l] = i.value));
+      if (l.name || l.amount) out.lines.push(l);
+    });
+    return { kind: $('#kind').value, data: out };
+  };
+  const save = async () => api('/api/documents/' + id, { method: 'PUT', body: collect() });
+  const on = (sel, fn) => { if ($(sel)) $(sel).onclick = guard(fn); };
+  on('#saveBtn', async () => { await save(); toast('Сохранено и проверено'); docView(id); });
+  on('#approveBtn', async () => { if (!locked) await save(); const r = await api(`/api/documents/${id}/approve`, { method: 'POST' });
+    toast(r.status === 'sent' ? 'Документ создан в 1С (не проведён) — проведите его в 1С' : r.status === 'error' ? 'Ошибка отправки в 1С — см. описание' : 'Одобрено'); docView(id); });
+  on('#send1cBtn', async () => { await api(`/api/documents/${id}/send1c`, { method: 'POST' }); docView(id); });
+  on('#syncBtn', async () => { const r = await api(`/api/documents/${id}/sync`, { method: 'POST' }); toast(r.status === 'posted' ? 'Проведён в 1С' : 'Пока не проведён'); docView(id); });
+  on('#reBtn', async () => { await api(`/api/documents/${id}/reprocess`, { method: 'POST' }); toast('Отправлено на распознавание'); docView(id); });
+  on('#rejectBtn', async () => {
+    const reason = prompt('Причина отклонения (необязательно):', '');
+    if (reason === null) return;
+    await api(`/api/documents/${id}/reject`, { method: 'POST', body: { reason } }); docView(id);
+  });
+  on('#clarifyBtn', async () => {
+    if (!locked) await save();
+    const dr = await api(`/api/documents/${id}/clarify`);
+    mailModal('Запрос уточнения', dr, async (m) => { await api(`/api/documents/${id}/clarify`, { method: 'POST', body: m }); toast('Письмо отправлено'); docView(id); });
+  });
+  on('#mailInvBtn', async () => {
+    if (!locked) await save();
+    const full = await api('/api/documents/' + id);
+    const dd = full.data;
+    mailModal('Отправить счёт клиенту', { to: '', subject: `Счёт на оплату № ${dd.number} от ${dateRu(dd.date)}`,
+      body: `Здравствуйте!\n\nНаправляем счёт на оплату № ${dd.number} от ${dateRu(dd.date)} на сумму ${money(dd.total)} ${dd.currency}.\nСчёт во вложении.\n\nС уважением,\n${dd.seller.name}` },
+      async (m) => { await api(`/api/documents/${id}/email-invoice`, { method: 'POST', body: m }); toast('Счёт отправлен'); docView(id); });
+  });
+  if (['new', 'processing'].includes(d.status)) REFRESH = setInterval(async () => {
+    const x = await api('/api/documents/' + id).catch(() => null);
+    if (x && !['new', 'processing'].includes(x.status)) { clearInterval(REFRESH); docView(id); }
+  }, 3000);
+}
+let VIEW_BEFORE = 'queue';
+const _go = go;
+go = (view, arg) => { if (view === 'doc' && VIEW !== 'doc') VIEW_BEFORE = VIEW; _go(view, arg); };
+
+function mailModal(title, m, onSend) {
+  modal(`<h2>${title}</h2>
+    <label class="f">Кому<input class="in" id="mTo" value="${esc(m.to)}" placeholder="email@company.kz"></label><br>
+    <label class="f">Тема<input class="in" id="mSubj" value="${esc(m.subject)}"></label><br>
+    <label class="f">Текст<textarea class="in" id="mBody" rows="10">${esc(m.body)}</textarea></label>
+    <div class="actions"><button class="btn" id="mCancel">Отмена</button><button class="btn primary" id="mSend">Отправить</button></div>`);
+  $('#mCancel').onclick = closeModal;
+  $('#mSend').onclick = guard(async () => {
+    await onSend({ to: $('#mTo').value.trim(), subject: $('#mSubj').value, body: $('#mBody').value });
+    closeModal();
+  });
+}
+
+// ---------- новые документы ----------
+const newInvoice = guard(async () => {
+  const d = await api('/api/documents/manual', { method: 'POST', body: { kind: 'invoice_out', data: { lines: [] } } });
+  go('doc', d.id);
+});
+function newManual() {
+  modal(`<h2>Документ вручную</h2><label class="f">Вид документа<select class="in" id="mk">
+    ${Object.entries(ME.kinds).filter(([k]) => k !== 'unknown').map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+    <div class="actions"><button class="btn" id="mc">Отмена</button><button class="btn primary" id="mo">Создать</button></div>`);
+  $('#mc').onclick = closeModal;
+  $('#mo').onclick = guard(async () => {
+    const d = await api('/api/documents/manual', { method: 'POST', body: { kind: $('#mk').value, data: { lines: [] } } });
+    closeModal(); go('doc', d.id);
+  });
+}
+
+// ---------- журнал ----------
+async function logView() {
+  const ev = await api('/api/events');
+  $('#main').innerHTML = `<div class="top"><h1>Журнал действий</h1></div>
+    <div class="card hist">${ev.map((e) => `<div><span class="t">${esc(e.ts.slice(0, 16))}</span><span>${e.doc_id ? `<a href="#" data-id="${e.doc_id}">#${e.doc_id}</a> ` : ''}<b>${esc(e.action)}</b> <span class="muted">${esc(e.who)}</span>
+      ${e.details ? '<br><span class="small muted" style="white-space:pre-wrap">' + esc(e.details.slice(0, 400)) + '</span>' : ''}</span></div>`).join('') || 'Пусто'}</div>`;
+  $$('#main a[data-id]').forEach((a) => (a.onclick = (e) => { e.preventDefault(); go('doc', +a.dataset.id); }));
+}
+
+// ---------- настройки ----------
+let S = null, TAB = 'company';
+async function settingsView() {
+  if (ME.role !== 'admin') {
+    $('#main').innerHTML = `<div class="top"><h1>Настройки</h1></div>${passwordCard()}`;
+    bindPassword(); return;
+  }
+  S = await api('/api/settings');
+  const tabs = { company: 'Компания', ai: 'ИИ-модель', mail: 'Почта', onec: '1С', rules: 'Правила', users: 'Пользователи', api: 'API' };
+  $('#main').innerHTML = `<div class="top"><h1>Настройки</h1></div>
+    <div class="tabs">${Object.entries(tabs).map(([k, v]) => `<button data-t="${k}" class="${k === TAB ? 'active' : ''}">${v}</button>`).join('')}</div>
+    <div id="tab"></div>`;
+  $$('.tabs button').forEach((b) => (b.onclick = () => { TAB = b.dataset.t; settingsView(); }));
+  ({ company: tabCompany, ai: tabAI, mail: tabMail, onec: tabOneC, rules: tabRules, users: tabUsers, api: tabApi })[TAB]();
+}
+
+function form(section, fields) {
+  const v = S[section];
+  return `<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(220px,1fr))">${fields.map(([k, label, type = 'text', opts]) => {
+    if (type === 'check') return `<label class="f">&nbsp;<span class="check"><input type="checkbox" data-s="${k}" ${v[k] ? 'checked' : ''}> ${label}</span></label>`;
+    if (type === 'select') return `<label class="f">${label}<select class="in" data-s="${k}">${opts.map(([ov, ol]) => `<option value="${ov}" ${String(v[k]) === String(ov) ? 'selected' : ''}>${ol}</option>`).join('')}</select></label>`;
+    return `<label class="f">${label}<input class="in" data-s="${k}" type="${type}" value="${esc(v[k] ?? '')}"></label>`;
+  }).join('')}</div>`;
+}
+async function saveSection(section) {
+  const val = {};
+  $$('#tab [data-s]').forEach((el) => {
+    val[el.dataset.s] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
+  });
+  await api('/api/settings/' + section, { method: 'PUT', body: val });
+  toast('Сохранено');
+  ME = await api('/api/me');
+}
+const saveBtn = (section, extra = '') => `<div class="actions"><button class="btn primary" id="save">Сохранить</button>${extra}</div><div id="res"></div>`;
+const showResult = (r) => { $('#res').innerHTML = `<div class="result ${r.ok ? 'ok' : 'bad'}">${esc(r.message)}</div>`; };
+
+function tabCompany() {
+  $('#tab').innerHTML = `<div class="card"><h2>Наша компания</h2><p class="hint">По БИН система понимает направление документа: где мы покупатель (входящие), а где продавец (исходящие). Реквизиты подставляются в счета клиентам.</p>
+    ${form('company', [['name', 'Наименование (ТОО «...»)'], ['bin', 'БИН'], ['iik', 'ИИК'], ['bik', 'БИК'], ['bank', 'Банк'], ['kbe', 'КБе'],
+      ['address', 'Адрес'], ['phone', 'Телефон'], ['director', 'Руководитель (для подписи)'], ['accountant', 'Главный бухгалтер'], ['vat_payer', 'Плательщик НДС', 'check']])}
+    ${saveBtn('company')}</div>`;
+  $('#save').onclick = guard(() => saveSection('company'));
+}
+
+function tabAI() {
+  $('#tab').innerHTML = `<div class="card"><h2>ИИ-модель</h2>
+    <p class="hint">По умолчанию — локальная модель через <b>Ollama</b>: документы не покидают компьютер. Установите Ollama с ollama.com и скачайте модели командами<br>
+    <code>ollama pull qwen2.5:7b</code> (для текстовых PDF, Excel, писем) и <code>ollama pull qwen2.5vl:7b</code> (для сканов и фото).<br>
+    Для слабого компьютера можно указать облачный сервис с OpenAI-совместимым API.</p>
+    ${form('ai', [['provider', 'Сервис', 'select', [['ollama', 'Ollama (локально)'], ['openai', 'OpenAI-совместимый API']]], ['url', 'Адрес сервиса'],
+      ['model', 'Модель для текста'], ['vision_model', 'Модель для сканов'], ['api_key', 'API-ключ (если нужен)', 'password'], ['timeout', 'Таймаут, сек', 'number']])}
+    ${saveBtn('ai', '<button class="btn" id="test">Проверить связь</button>')}</div>`;
+  $('#save').onclick = guard(() => saveSection('ai'));
+  $('#test').onclick = guard(async () => { await saveSection('ai'); showResult(await api('/api/test/ai', { method: 'POST' })); });
+}
+
+function tabMail() {
+  $('#tab').innerHTML = `<div class="card"><h2>Почта</h2>
+    <p class="hint">Заведите отдельный ящик (например buh-docs@компания.kz). Каждое вложение письма станет документом в очереди. Для Gmail и Mail.ru нужен «пароль приложения».</p>
+    ${form('mail', [['enabled', 'Принимать письма', 'check'], ['poll_minutes', 'Проверять каждые, мин', 'number'],
+      ['imap_host', 'IMAP-сервер (imap.mail.ru)'], ['imap_port', 'IMAP-порт', 'number'], ['imap_user', 'Логин (email)'], ['imap_password', 'Пароль', 'password'], ['imap_folder', 'Папка'],
+      ['smtp_host', 'SMTP-сервер (smtp.mail.ru)'], ['smtp_port', 'SMTP-порт (465 или 587)', 'number'], ['smtp_user', 'SMTP-логин (если другой)'], ['smtp_password', 'SMTP-пароль (если другой)', 'password'],
+      ['from_name', 'Имя отправителя'], ['allowed_senders', 'Принимать только от (email или домены через запятую)'], ['auto_clarify', 'Сразу запрашивать недостающие данные письмом', 'check']])}
+    ${saveBtn('mail', '<button class="btn" id="test">Проверить связь</button>')}</div>`;
+  $('#save').onclick = guard(() => saveSection('mail'));
+  $('#test').onclick = guard(async () => { await saveSection('mail'); showResult(await api('/api/test/mail', { method: 'POST' })); });
+}
+
+async function tabOneC() {
+  const mapping = await api('/api/mapping');
+  $('#tab').innerHTML = `<div class="card"><h2>Подключение к 1С (OData)</h2>
+    <p class="hint">В 1С: опубликуйте базу на веб-сервере с галочкой «Публиковать стандартный интерфейс OData», затем в обработке «Настройка стандартного интерфейса OData» включите нужные справочники и документы (Контрагенты, Номенклатура, Организации, Договоры, Банковские счета и документы из сопоставления ниже). Создайте в 1С отдельного пользователя для интеграции.<br>
+    Документы создаются <b>непроведёнными</b> — проводит бухгалтер в 1С, после этого статус здесь сменится на «Проведён».</p>
+    ${form('onec', [['enabled', 'Отправлять одобренные документы в 1С', 'check'], ['url', 'Адрес публикации (http://сервер/база)'], ['user', 'Пользователь 1С'], ['password', 'Пароль', 'password'], ['sync_minutes', 'Проверять проведение каждые, мин', 'number']])}
+    <label class="f" style="max-width:440px;margin-top:8px">Организация в 1С<select class="in" data-s="organization_key" id="org">
+      <option value="${esc(S.onec.organization_key || '')}">${esc(S.onec.organization_name || (S.onec.organization_key ? 'выбрана' : '— нажмите «Проверить связь» —'))}</option></select></label>
+    <input type="hidden" data-s="organization_name" id="orgName" value="${esc(S.onec.organization_name || '')}">
+    ${saveBtn('onec', '<button class="btn" id="test">Проверить связь</button>')}</div>
+    <div class="card"><h2>Сопоставление полей с 1С</h2>
+      <p class="hint">Какие документы создавать в 1С и как заполнять реквизиты. Шаблон рассчитан на «1С:Бухгалтерию для Казахстана 3.0»; для доработанной конфигурации поправьте имена и нажмите «Проверить по метаданным» — система покажет, каких объектов и реквизитов нет. Реквизиты, которых нет в 1С, при отправке пропускаются.</p>
+      <textarea class="in code" id="map">${esc(JSON.stringify(mapping, null, 2))}</textarea>
+      <div class="actions"><button class="btn primary" id="saveMap">Сохранить сопоставление</button><button class="btn" id="checkMap">Проверить по метаданным 1С</button><button class="btn red" id="resetMap">Вернуть шаблон</button></div>
+      <div id="mapRes"></div></div>`;
+  $('#org').onchange = () => { $('#orgName').value = $('#org').selectedOptions[0].textContent; };
+  $('#save').onclick = guard(() => saveSection('onec'));
+  $('#test').onclick = guard(async () => {
+    await saveSection('onec');
+    const r = await api('/api/test/onec', { method: 'POST' });
+    showResult(r);
+    if (r.ok && r.organizations?.length) {
+      const cur = S.onec.organization_key;
+      $('#org').innerHTML = '<option value="">— выберите —</option>' + r.organizations.map((o) => `<option value="${o.key}" ${o.key === cur ? 'selected' : ''}>${esc(o.name)}</option>`).join('');
+      $('#res').innerHTML += '<div class="hint">Выберите организацию и нажмите «Сохранить».</div>';
+    }
+  });
+  $('#saveMap').onclick = guard(async () => { await api('/api/mapping', { method: 'PUT', body: $('#map').value }); toast('Сопоставление сохранено'); });
+  $('#checkMap').onclick = guard(async () => {
+    await api('/api/mapping', { method: 'PUT', body: $('#map').value });
+    const r = await api('/api/test/mapping', { method: 'POST' });
+    $('#mapRes').innerHTML = r.notes.map((n) => `<div class="issue ${n.level === 'ok' ? 'ok' : n.level}">${esc(n.text)}</div>`).join('');
+  });
+  $('#resetMap').onclick = guard(async () => { if (!confirm('Вернуть шаблон? Ваши правки сопоставления пропадут.')) return; const m = await api('/api/mapping/reset', { method: 'POST' }); $('#map').value = JSON.stringify(m, null, 2); toast('Шаблон восстановлен'); });
+}
+
+function tabRules() {
+  $('#tab').innerHTML = `<div class="card"><h2>Правила</h2>
+    ${form('rules', [['default_vat', 'Ставка НДС по умолчанию, %', 'number'], ['knp_default', 'КНП по умолчанию'], ['invoice_due_days', 'Срок оплаты счёта, дней', 'number'],
+      ['invoice_prefix', 'Префикс номера счёта'], ['invoice_next', 'Следующий номер счёта', 'number'],
+      ['auto_approve', 'Одобрять без проверки, если нет ошибок (не рекомендуется)', 'check']])}
+    ${saveBtn('rules')}</div>`;
+  $('#save').onclick = guard(() => saveSection('rules'));
+}
+
+async function tabUsers() {
+  const users = await api('/api/users');
+  $('#tab').innerHTML = `<div class="card"><h2>Пользователи</h2>
+    <table class="list"><thead><tr><th>Логин</th><th>Имя</th><th>Роль</th><th></th></tr></thead><tbody>
+    ${users.map((u) => `<tr><td>${esc(u.username)}</td><td>${esc(u.name)}</td><td>${u.role === 'admin' ? 'Администратор' : 'Бухгалтер'}</td>
+      <td>${u.username !== ME.username ? `<button class="btn sm red" data-del="${esc(u.username)}">Удалить</button>` : ''}</td></tr>`).join('')}</tbody></table>
+    <h3 style="margin-top:16px">Добавить / изменить пароль</h3>
+    <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(180px,1fr))">
+      <label class="f">Логин<input class="in" id="uName"></label><label class="f">Имя<input class="in" id="uFull"></label>
+      <label class="f">Пароль<input class="in" id="uPass" type="password"></label>
+      <label class="f">Роль<select class="in" id="uRole"><option value="operator">Бухгалтер</option><option value="admin">Администратор</option></select></label></div>
+    <div class="actions"><button class="btn primary" id="uAdd">Сохранить</button></div></div>${passwordCard()}`;
+  $$('[data-del]').forEach((b) => (b.onclick = guard(async () => { if (confirm('Удалить ' + b.dataset.del + '?')) { await api('/api/users/' + b.dataset.del, { method: 'DELETE' }); tabUsers(); } })));
+  $('#uAdd').onclick = guard(async () => {
+    await api('/api/users', { method: 'POST', body: { username: $('#uName').value, name: $('#uFull').value, password: $('#uPass').value, role: $('#uRole').value } });
+    toast('Пользователь сохранён'); tabUsers();
+  });
+  bindPassword();
+}
+const passwordCard = () => `<div class="card"><h2>Мой пароль</h2><div class="grid"><label class="f">Старый<input class="in" id="pOld" type="password"></label>
+  <label class="f">Новый (от 6 символов)<input class="in" id="pNew" type="password"></label></div><div class="actions"><button class="btn primary" id="pSave">Сменить</button></div></div>`;
+function bindPassword() {
+  $('#pSave').onclick = guard(async () => { await api('/api/password', { method: 'POST', body: { old: $('#pOld').value, new: $('#pNew').value } }); toast('Пароль изменён'); $('#pOld').value = $('#pNew').value = ''; });
+}
+
+function tabApi() {
+  $('#tab').innerHTML = `<div class="card"><h2>API для других систем</h2>
+    <p class="hint">Другие программы (CRM, сайт, телеграм-бот) могут передавать документы в очередь. Токен ${S.api_token_set ? '<b>создан</b>' : 'ещё не создан'}.</p>
+    <pre class="card" style="background:#f7f8fa;white-space:pre-wrap;font-size:12px">Отправить файл:
+curl -H "Authorization: Bearer ТОКЕН" -F "file=@schet.pdf" ${location.origin}/api/v1/documents
+
+Отправить готовые данные (счёт клиенту):
+curl -H "Authorization: Bearer ТОКЕН" -F "kind=invoice_out" \\
+  -F 'data={"buyer":{"name":"ТОО Пример","bin":"..."},"lines":[{"name":"Услуга","qty":1,"price":100000}]}' \\
+  ${location.origin}/api/v1/documents
+
+Статус документа:
+curl -H "Authorization: Bearer ТОКЕН" ${location.origin}/api/v1/documents/ID</pre>
+    <div class="actions"><button class="btn primary" id="tok">${S.api_token_set ? 'Выпустить новый токен' : 'Создать токен'}</button></div><div id="res"></div></div>`;
+  $('#tok').onclick = guard(async () => {
+    if (S.api_token_set && !confirm('Старый токен перестанет работать. Продолжить?')) return;
+    const r = await api('/api/settings/api-token', { method: 'POST' });
+    $('#res').innerHTML = `<div class="result ok">Токен (сохраните, больше он показан не будет):\n${esc(r.token)}</div>`;
+    S.api_token_set = true;
+  });
+}
+
+// ---------- старт ----------
+(async () => {
+  ME = await api('/api/me');
+  $('#who').innerHTML = `${esc(ME.name || ME.username)} · <a href="#" id="logout" style="color:#9fb3d6">выйти</a>`;
+  $('#logout').onclick = guard(async (e) => { e.preventDefault(); await api('/api/logout', { method: 'POST' }); location.href = '/login'; });
+  if (ME.role !== 'admin') $('#navSettings').textContent = 'Мой пароль';
+  setInterval(refreshCounts, 15000);
+  go(ME.company_set ? 'queue' : 'settings');
+})();

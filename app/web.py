@@ -1,0 +1,564 @@
+"""Веб-интерфейс и API ИИ-бухгалтера."""
+import asyncio
+import json
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.middleware.sessions import SessionMiddleware
+
+from . import config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
+from .schema import KINDS, STATUSES, normalize
+
+SECRET_FIELDS = {("mail", "imap_password"), ("mail", "smtp_password"), ("onec", "password"), ("ai", "api_key")}
+MASK = "••••••"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init()
+    if config.WORKER:
+        worker.start()
+    yield
+    worker.stop()
+
+
+app = FastAPI(title="ИИ-бухгалтер", lifespan=lifespan, docs_url=None, redoc_url=None)
+app.add_middleware(SessionMiddleware, secret_key=config.secret_key(), session_cookie="buh_session",
+                   max_age=60 * 60 * 12, same_site="lax")
+app.mount("/static", StaticFiles(directory=config.STATIC_DIR), name="static")
+
+
+@app.exception_handler(db.UserError)
+@app.exception_handler(onec.OneCError)
+@app.exception_handler(mail.MailError)
+@app.exception_handler(llm.AIError)
+async def user_error(_: Request, exc: Exception):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+# ---------- доступ ----------
+
+def user(request: Request) -> dict:
+    u = request.session.get("user")
+    if not u:
+        raise HTTPException(401, "Нужно войти")
+    return u
+
+
+def admin(u: dict = Depends(user)) -> dict:
+    if u["role"] != "admin":
+        raise HTTPException(403, "Только для администратора")
+    return u
+
+
+def who(u: dict) -> str:
+    return u.get("name") or u["username"]
+
+
+_fails: dict[str, list[float]] = {}
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/login")
+async def login(data: LoginIn, request: Request):
+    ip = request.client.host if request.client else "?"
+    recent = [t for t in _fails.get(ip, []) if time.time() - t < 600]
+    if len(recent) >= 10:
+        raise HTTPException(429, "Слишком много попыток. Подождите 10 минут")
+    u = db.check_user(data.username, data.password)
+    if not u:
+        _fails[ip] = recent + [time.time()]
+        await asyncio.sleep(1)
+        raise HTTPException(401, "Неверный логин или пароль")
+    request.session["user"] = u
+    db.log(None, "Вход в систему", "", u["username"])
+    return u
+
+
+@app.post("/api/logout")
+def logout(request: Request):
+    request.session.clear()
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(u: dict = Depends(user)):
+    return {**u, "kinds": KINDS, "statuses": STATUSES, "worker": worker.state,
+            "onec_enabled": db.get_setting("onec").get("enabled"),
+            "company_set": bool(db.get_setting("company").get("bin"))}
+
+
+# ---------- документы ----------
+
+@app.get("/api/documents")
+def documents(status: str = "", kind: str = "", q: str = "", _: dict = Depends(user)):
+    return db.list_documents(status=status, kind=kind, q=q)
+
+
+@app.get("/api/counts")
+def counts(_: dict = Depends(user)):
+    return db.counts()
+
+
+def _save_upload(f: UploadFile, content: bytes) -> Path:
+    if Path(f.filename or "").suffix.lower() not in extract.SUPPORTED:
+        raise db.UserError(f"Формат файла «{f.filename}» не поддерживается. Подходят: PDF, фото, Excel, Word")
+    if len(content) > 25 * 1024 * 1024:
+        raise db.UserError(f"Файл «{f.filename}» больше 25 МБ")
+    return mail.save_file(content, f.filename or "file")
+
+
+@app.post("/api/documents/upload")
+async def upload(files: list[UploadFile] = File(...), u: dict = Depends(user)):
+    ids = []
+    for f in files:
+        content = await f.read()
+        path = _save_upload(f, content)
+        doc_id = db.create_document(source="upload", file_name=f.filename, file_path=str(path),
+                                    mime=f.content_type or "", created_by=who(u))
+        db.log(doc_id, "Загружен файл", f.filename or "", who(u))
+        ids.append(doc_id)
+    return {"ids": ids}
+
+
+class DocIn(BaseModel):
+    kind: str | None = None
+    data: dict
+
+
+def _prepare(kind: str, raw: dict, old: dict | None = None) -> dict:
+    data = normalize(raw)
+    data["_edited"] = True
+    if old and old.get("_kind_locked"):
+        data["_kind_locked"] = True
+    if kind in KINDS and kind != "unknown":
+        data = pipeline.fill_our_side(kind, data)
+    return data
+
+
+@app.post("/api/documents/manual")
+def manual(body: DocIn, u: dict = Depends(user)):
+    kind = body.kind if body.kind in KINDS else "unknown"
+    if kind == "invoice_out" and not body.data.get("number"):
+        body.data["number"] = db.next_invoice_number()
+    data = _prepare(kind, body.data)
+    data["_kind_locked"] = True
+    doc_id = db.create_document(source="manual", kind=kind, status="review", data=data, created_by=who(u))
+    pipeline.evaluate(doc_id, kind, data)
+    db.log(doc_id, "Создан вручную", KINDS[kind], who(u))
+    return _full(doc_id)
+
+
+def _full(doc_id: int) -> dict:
+    doc = db.get_document(doc_id)
+    if not doc:
+        raise HTTPException(404, "Документ не найден")
+    doc.pop("ai_raw", None)
+    doc["missing"] = validate.missing_fields(doc["kind"], doc["data"]) if doc["data"] else []
+    doc["events"] = db.events(doc_id, 100)
+    doc["has_file"] = bool(doc.get("file_path")) and Path(doc["file_path"]).exists()
+    return doc
+
+
+@app.get("/api/documents/{doc_id}")
+def document(doc_id: int, _: dict = Depends(user)):
+    return _full(doc_id)
+
+
+@app.get("/api/documents/{doc_id}/file")
+def document_file(doc_id: int, _: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if not doc or not doc.get("file_path") or not Path(doc["file_path"]).exists():
+        raise HTTPException(404, "Файла нет")
+    return FileResponse(doc["file_path"], filename=doc["file_name"], content_disposition_type="inline")
+
+
+LOCKED = ("sent", "posted")
+
+
+@app.put("/api/documents/{doc_id}")
+def save(doc_id: int, body: DocIn, u: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if not doc:
+        raise HTTPException(404, "Документ не найден")
+    if doc["status"] in LOCKED:
+        raise db.UserError("Документ уже создан в 1С — правьте его в 1С")
+    kind = body.kind if body.kind in KINDS else doc["kind"]
+    data = _prepare(kind, body.data, doc["data"])
+    if kind != doc["kind"]:
+        data["_kind_locked"] = True
+    if kind == "invoice_out":
+        pipeline.recalc(data)
+    status = "review" if doc["status"] in ("error", "clarify", "new", "approved", "rejected") else doc["status"]
+    db.update_document(doc_id, status=status, error="")
+    pipeline.evaluate(doc_id, kind, data)
+    db.log(doc_id, "Изменён", "Правка полей", who(u))
+    return _full(doc_id)
+
+
+@app.post("/api/documents/{doc_id}/reprocess")
+def reprocess(doc_id: int, u: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if doc["status"] in LOCKED:
+        raise db.UserError("Документ уже в 1С")
+    data = doc["data"] or {}
+    data.pop("_edited", None)
+    db.update_document(doc_id, status="new", data=data, error="")
+    db.log(doc_id, "Отправлен на повторное распознавание", "", who(u))
+    return _full(doc_id)
+
+
+@app.post("/api/documents/{doc_id}/approve")
+def approve(doc_id: int, u: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if doc["status"] in LOCKED:
+        raise db.UserError("Документ уже в 1С")
+    issues = validate.check(doc_id, doc["kind"], doc["data"])
+    db.update_document(doc_id, issues=issues)
+    if validate.has_errors(issues):
+        raise db.UserError("Сначала исправьте ошибки (отмечены красным)")
+    db.update_document(doc_id, status="approved", approved_by=who(u))
+    db.log(doc_id, "Одобрен", "", who(u))
+    if db.get_setting("onec").get("enabled"):
+        worker.send_to_1c(db.get_document(doc_id), who(u))
+    return _full(doc_id)
+
+
+@app.post("/api/documents/{doc_id}/send1c")
+def send1c(doc_id: int, u: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if doc["status"] not in ("approved", "error"):
+        raise db.UserError("Отправить можно одобренный документ")
+    if not doc["data"] or validate.has_errors(validate.check(doc_id, doc["kind"], doc["data"])):
+        raise db.UserError("В документе есть ошибки — исправьте и одобрите заново")
+    worker.send_to_1c(doc, who(u))
+    return _full(doc_id)
+
+
+@app.post("/api/documents/{doc_id}/sync")
+def sync(doc_id: int, u: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if onec.sync_status(doc):
+        db.update_document(doc_id, status="posted")
+        db.log(doc_id, "Проведён в 1С", "", who(u))
+    return _full(doc_id)
+
+
+class RejectIn(BaseModel):
+    reason: str = ""
+
+
+@app.post("/api/documents/{doc_id}/reject")
+def reject(doc_id: int, body: RejectIn, u: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if doc["status"] in LOCKED:
+        raise db.UserError("Документ уже в 1С — пометьте его на удаление в 1С")
+    db.update_document(doc_id, status="rejected")
+    db.log(doc_id, "Отклонён", body.reason, who(u))
+    return _full(doc_id)
+
+
+@app.get("/api/documents/{doc_id}/clarify")
+def clarify_draft(doc_id: int, _: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    return mail.draft_clarification(doc, validate.missing_fields(doc["kind"], doc["data"] or {}))
+
+
+class MailIn(BaseModel):
+    to: str
+    subject: str
+    body: str
+
+
+@app.post("/api/documents/{doc_id}/clarify")
+def clarify_send(doc_id: int, body: MailIn, u: dict = Depends(user)):
+    mail.send_clarification(doc_id, [], body.model_dump(), who(u))
+    db.update_document(doc_id, status="clarify")
+    return _full(doc_id)
+
+
+# ---------- счета клиентам ----------
+
+@app.get("/api/documents/{doc_id}/invoice.pdf")
+def invoice(doc_id: int, _: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if doc["kind"] != "invoice_out":
+        raise db.UserError("PDF формируется только для счетов клиентам")
+    pdf = invoice_pdf.build(doc["data"], db.get_setting("company"))
+    name = f"Счет_{doc['data'].get('number', doc_id)}.pdf"
+    from urllib.parse import quote
+    return Response(pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(name)}"})
+
+
+@app.post("/api/documents/{doc_id}/email-invoice")
+def email_invoice(doc_id: int, body: MailIn, u: dict = Depends(user)):
+    doc = db.get_document(doc_id)
+    if doc["kind"] != "invoice_out":
+        raise db.UserError("Отправить можно только счёт клиенту")
+    pdf = invoice_pdf.build(doc["data"], db.get_setting("company"))
+    mail.send(body.to, body.subject, body.body, doc_id=doc_id,
+              attachments=[(f"Счет_{doc['data'].get('number', doc_id)}.pdf", pdf, "application/pdf")])
+    db.log(doc_id, "Счёт отправлен клиенту", f"Кому: {body.to}", who(u))
+    return _full(doc_id)
+
+
+@app.get("/api/parties")
+def parties(q: str = "", _: dict = Depends(user)):
+    """Ранее встречавшиеся контрагенты — для автозаполнения."""
+    found: dict[str, dict] = {}
+    our = db.get_setting("company").get("bin")
+    for d in db.list_documents(limit=2000):
+        for side in ("buyer", "seller"):
+            p = (d.get("data") or {}).get(side) or {}
+            if p.get("bin") and p["bin"] != our:
+                if not q or q.lower() in (p.get("name", "") + p["bin"]).lower():
+                    cur = found.setdefault(p["bin"], {})
+                    for k, v in p.items():  # собираем самые полные реквизиты
+                        if v and not cur.get(k):
+                            cur[k] = v
+    return list(found.values())[:30]
+
+
+# ---------- выгрузка в Excel (если прямого подключения к 1С нет) ----------
+
+@app.get("/api/export.xlsx")
+def export(status: str = "approved,sent,posted", _: dict = Depends(user)):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Документы"
+    head = ["№ в системе", "Вид", "Статус", "Номер", "Дата", "Контрагент", "БИН/ИИН", "ИИК", "БИК",
+            "Сумма", "НДС", "Ставка НДС", "КНП", "Назначение", "Договор"]
+    ws.append(head)
+    lines = wb.create_sheet("Строки")
+    lines.append(["№ в системе", "Номер документа", "Наименование", "Количество", "Ед.", "Цена", "Сумма", "НДС"])
+    for d in db.list_documents(status=status, limit=5000):
+        data = d["data"] or {}
+        if not data:
+            continue
+        party = data["seller"] if d["kind"] in ("invoice_in", "sf_in") else data["buyer"]
+        ws.append([d["id"], KINDS.get(d["kind"]), STATUSES.get(d["status"]), data.get("number"), data.get("date"),
+                   party.get("name"), party.get("bin"), party.get("iik"), party.get("bik"), data.get("total"),
+                   data.get("vat_amount"), data.get("vat_rate"), data.get("knp"), data.get("purpose"),
+                   data.get("contract")])
+        for ln in data.get("lines") or []:
+            lines.append([d["id"], data.get("number"), ln["name"], ln["qty"], ln["unit"], ln["price"],
+                          ln["amount"], ln.get("vat_amount")])
+    for sheet in (ws, lines):
+        for c in sheet[1]:
+            c.font = Font(bold=True)
+        sheet.freeze_panes = "A2"
+        for col in sheet.columns:
+            sheet.column_dimensions[col[0].column_letter].width = 18
+    buf = BytesIO()
+    wb.save(buf)
+    return Response(buf.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="buh_{datetime.now():%Y-%m-%d}.xlsx"'})
+
+
+# ---------- настройки ----------
+
+@app.get("/api/settings")
+def settings(_: dict = Depends(admin)):
+    out = {k: db.get_setting(k) for k in ("company", "ai", "mail", "onec", "rules")}
+    for sec, key in SECRET_FIELDS:
+        if out[sec].get(key):
+            out[sec][key] = MASK
+    out["api_token_set"] = bool(db.get_setting("api_token"))
+    return out
+
+
+@app.put("/api/settings/{key}")
+def set_settings(key: str, value: dict, u: dict = Depends(admin)):
+    if key not in ("company", "ai", "mail", "onec", "rules"):
+        raise HTTPException(404)
+    old = db.get_setting(key)
+    for sec, field in SECRET_FIELDS:
+        if sec == key and value.get(field) == MASK:
+            value[field] = old.get(field, "")
+    if key == "company" and value.get("bin"):
+        from . import kz
+        value["bin"] = kz.digits(value["bin"])
+        if not kz.check_bin(value["bin"]):
+            raise db.UserError("БИН компании не проходит проверку — проверьте цифры")
+    db.set_setting(key, {**old, **value})
+    db.log(None, "Изменены настройки", key, who(u))
+    return {"ok": True}
+
+
+@app.post("/api/settings/api-token")
+def new_token(u: dict = Depends(admin)):
+    import secrets
+    token = "buh_" + secrets.token_urlsafe(32)
+    db.set_setting("api_token", token)
+    db.log(None, "Создан новый API-токен", "", who(u))
+    return {"token": token}
+
+
+@app.get("/api/mapping")
+def mapping(_: dict = Depends(admin)):
+    return db.get_mapping()
+
+
+@app.put("/api/mapping")
+async def set_mapping(request: Request, u: dict = Depends(admin)):
+    try:
+        value = json.loads(await request.body())
+    except json.JSONDecodeError as e:
+        raise db.UserError(f"Ошибка в JSON: строка {e.lineno}, позиция {e.colno}: {e.msg}")
+    if not isinstance(value.get("documents"), dict):
+        raise db.UserError("В сопоставлении должен быть раздел documents")
+    db.set_setting("mapping", value)
+    db.log(None, "Изменено сопоставление с 1С", "", who(u))
+    return {"ok": True}
+
+
+@app.post("/api/mapping/reset")
+def reset_mapping(u: dict = Depends(admin)):
+    with db.connect() as con:
+        con.execute("DELETE FROM settings WHERE key='mapping'")
+    return db.get_mapping()
+
+
+@app.post("/api/test/{what}")
+def test(what: str, _: dict = Depends(admin)):
+    if what == "ai":
+        return llm.test_connection()
+    if what == "mail":
+        return mail.test_connection()
+    if what == "onec":
+        return onec.test_connection()
+    if what == "mapping":
+        return {"ok": True, "notes": onec.check_mapping()}
+    raise HTTPException(404)
+
+
+@app.post("/api/mail/poll")
+def poll_now(_: dict = Depends(user)):
+    if not db.get_setting("mail").get("enabled"):
+        raise db.UserError("Приём почты выключен (Настройки → Почта)")
+    return {"messages": mail.poll()}
+
+
+@app.get("/api/events")
+def events(_: dict = Depends(user)):
+    return db.events(limit=300)
+
+
+# ---------- пользователи ----------
+
+class UserIn(BaseModel):
+    username: str
+    password: str
+    role: str = "operator"
+    name: str = ""
+
+
+@app.get("/api/users")
+def users(_: dict = Depends(admin)):
+    return db.list_users()
+
+
+@app.post("/api/users")
+def add_user(body: UserIn, u: dict = Depends(admin)):
+    db.add_user(body.username, body.password, body.role, body.name)
+    db.log(None, "Пользователь сохранён", body.username, who(u))
+    return db.list_users()
+
+
+@app.delete("/api/users/{username}")
+def del_user(username: str, u: dict = Depends(admin)):
+    if username == u["username"]:
+        raise db.UserError("Нельзя удалить самого себя")
+    db.delete_user(username)
+    return db.list_users()
+
+
+class PasswordIn(BaseModel):
+    old: str
+    new: str
+
+
+@app.post("/api/password")
+def password(body: PasswordIn, u: dict = Depends(user)):
+    if not db.check_user(u["username"], body.old):
+        raise db.UserError("Старый пароль неверный")
+    db.add_user(u["username"], body.new, u["role"], u.get("name", ""))
+    pw = config.DATA_DIR / "ПАРОЛЬ.txt"
+    if pw.exists():
+        pw.unlink()
+    return {"ok": True}
+
+
+# ---------- API для других систем ----------
+
+def api_auth(request: Request) -> str:
+    token = db.get_setting("api_token")
+    got = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    import hmac
+    if not token or not hmac.compare_digest(got, token):
+        raise HTTPException(401, "Неверный API-токен")
+    return "api"
+
+
+@app.post("/api/v1/documents")
+async def api_create(request: Request, file: UploadFile | None = File(None), kind: str = Form(""),
+                     data: str = Form(""), _: str = Depends(api_auth)):
+    """Принимает файл (multipart) или готовые данные (поле data — JSON)."""
+    if file is not None:
+        content = await file.read()
+        path = _save_upload(file, content)
+        doc_id = db.create_document(source="api", file_name=file.filename, file_path=str(path),
+                                    mime=file.content_type or "", created_by="API")
+    elif data:
+        try:
+            raw = json.loads(data)
+        except json.JSONDecodeError:
+            raise db.UserError("Поле data должно быть JSON")
+        k = kind if kind in KINDS else "unknown"
+        prepared = _prepare(k, raw)
+        prepared["_kind_locked"] = k != "unknown"
+        doc_id = db.create_document(source="api", kind=k, status="review", data=prepared, created_by="API")
+        pipeline.evaluate(doc_id, k, prepared)
+    else:
+        raise db.UserError("Передайте file или data")
+    db.log(doc_id, "Получен через API", "", "API")
+    return {"id": doc_id, "status": db.get_document(doc_id)["status"]}
+
+
+@app.get("/api/v1/documents/{doc_id}")
+def api_status(doc_id: int, _: str = Depends(api_auth)):
+    doc = db.get_document(doc_id)
+    if not doc:
+        raise HTTPException(404)
+    return {"id": doc_id, "status": doc["status"], "status_name": STATUSES.get(doc["status"]),
+            "kind": doc["kind"], "data": doc["data"], "issues": doc["issues"], "onec": doc["onec"]}
+
+
+# ---------- страницы ----------
+
+@app.get("/login")
+def login_page():
+    return FileResponse(config.STATIC_DIR / "login.html")
+
+
+@app.get("/")
+def index(request: Request):
+    if not request.session.get("user"):
+        return RedirectResponse("/login")
+    return FileResponse(config.STATIC_DIR / "index.html")

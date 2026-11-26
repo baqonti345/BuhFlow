@@ -1,0 +1,12 @@
+# данные, документы и секреты — не в GitHub
+.env
+data/
+*.db
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/

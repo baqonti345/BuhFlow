@@ -1,0 +1,157 @@
+{
+  "_описание": "Сопоставление полей с 1С через OData. Шаблон для «1С:Бухгалтерия для Казахстана 3.0». Для доработанной конфигурации поправьте имена объектов и реквизитов, затем нажмите «Проверить по метаданным 1С». Значения: $поле — из документа ($party — контрагент, $line — строка), {поле} — шаблон текста, @org — организация, @counterparty / @item / @contract / @account — найденные в 1С ссылки, @prev.0 — первый созданный документ, |datetime — дата в формате 1С.",
+
+  "lookups": {
+    "counterparty": {
+      "entity": "Catalog_Контрагенты",
+      "match": [
+        {"field": "ИдентификационныйКодЛичности", "value": "$party.bin"},
+        {"field": "Description", "value": "$party.name"}
+      ],
+      "create": {
+        "Description": "$party.name",
+        "НаименованиеПолное": "$party.name",
+        "ИдентификационныйКодЛичности": "$party.bin"
+      }
+    },
+    "account": {
+      "entity": "Catalog_БанковскиеСчета",
+      "match": [{"field": "НомерСчета", "value": "$party.iik"}],
+      "create": null
+    },
+    "contract": {
+      "entity": "Catalog_ДоговорыКонтрагентов",
+      "match": [{"field": "Owner_Key", "value": "@counterparty"}],
+      "create": null
+    },
+    "item": {
+      "entity": "Catalog_Номенклатура",
+      "match": [{"field": "Description", "value": "$line.name"}],
+      "create": {"Description": "$line.name", "НаименованиеПолное": "$line.name"}
+    }
+  },
+
+  "documents": {
+    "invoice_in": [
+      {
+        "title": "Платёжное поручение исходящее",
+        "entity": "Document_ПлатежноеПоручениеИсходящее",
+        "fields": {
+          "Date": "$today|datetime",
+          "Организация_Key": "@org",
+          "Контрагент_Key": "@counterparty",
+          "СчетКонтрагента_Key": "@account",
+          "ДоговорКонтрагента_Key": "@contract",
+          "СуммаДокумента": "$total",
+          "КодНазначенияПлатежа": "$knp",
+          "НазначениеПлатежа": "Оплата по счёту № {number} от {date_ru}. {purpose} Сумма {total_str} тенге, в т.ч. НДС {vat_str}",
+          "Комментарий": "Создано ИИ-бухгалтером из документа #{doc_id}"
+        }
+      }
+    ],
+    "sf_in": [
+      {
+        "title": "Поступление товаров и услуг",
+        "entity": "Document_ПоступлениеТоваровУслуг",
+        "fields": {
+          "Date": "$date|datetime",
+          "Организация_Key": "@org",
+          "Контрагент_Key": "@counterparty",
+          "ДоговорКонтрагента_Key": "@contract",
+          "СуммаДокумента": "$total",
+          "СуммаВключаетНДС": "$prices_include_vat",
+          "НомерВходящегоДокумента": "$number",
+          "ДатаВходящегоДокумента": "$date|datetime",
+          "Комментарий": "Создано ИИ-бухгалтером из документа #{doc_id}"
+        },
+        "tables": {
+          "Услуги": {
+            "Номенклатура_Key": "@item",
+            "Содержание": "$line.name",
+            "Количество": "$line.qty",
+            "Цена": "$line.price",
+            "Сумма": "$line.amount",
+            "СуммаНДС": "$line.vat_amount"
+          }
+        }
+      },
+      {
+        "title": "Счёт-фактура полученный",
+        "entity": "Document_СчетФактураПолученный",
+        "optional": true,
+        "fields": {
+          "Date": "$date|datetime",
+          "Организация_Key": "@org",
+          "Контрагент_Key": "@counterparty",
+          "ДокументОснование": "@prev.0",
+          "ДокументОснование_Type": "StandardODATA.Document_ПоступлениеТоваровУслуг",
+          "НомерВходящегоДокумента": "$number",
+          "ДатаВходящегоДокумента": "$date|datetime",
+          "РегистрационныйНомерЭСФ": "$esf_number"
+        }
+      }
+    ],
+    "sf_out": [
+      {
+        "title": "Реализация товаров и услуг",
+        "entity": "Document_РеализацияТоваровУслуг",
+        "fields": {
+          "Date": "$turnover_date_or_date|datetime",
+          "Организация_Key": "@org",
+          "Контрагент_Key": "@counterparty",
+          "ДоговорКонтрагента_Key": "@contract",
+          "СуммаДокумента": "$total",
+          "СуммаВключаетНДС": "$prices_include_vat",
+          "Комментарий": "Создано ИИ-бухгалтером из документа #{doc_id}, СФ № {number}"
+        },
+        "tables": {
+          "Услуги": {
+            "Номенклатура_Key": "@item",
+            "Содержание": "$line.name",
+            "Количество": "$line.qty",
+            "Цена": "$line.price",
+            "Сумма": "$line.amount",
+            "СуммаНДС": "$line.vat_amount"
+          }
+        }
+      },
+      {
+        "title": "Счёт-фактура выданный",
+        "entity": "Document_СчетФактураВыданный",
+        "optional": true,
+        "fields": {
+          "Date": "$date|datetime",
+          "Организация_Key": "@org",
+          "Контрагент_Key": "@counterparty",
+          "ДокументОснование": "@prev.0",
+          "ДокументОснование_Type": "StandardODATA.Document_РеализацияТоваровУслуг"
+        }
+      }
+    ],
+    "invoice_out": [
+      {
+        "title": "Счёт на оплату покупателю",
+        "entity": "Document_СчетНаОплатуПокупателю",
+        "fields": {
+          "Date": "$date|datetime",
+          "Организация_Key": "@org",
+          "Контрагент_Key": "@counterparty",
+          "ДоговорКонтрагента_Key": "@contract",
+          "СуммаДокумента": "$total",
+          "СуммаВключаетНДС": "$prices_include_vat",
+          "Комментарий": "Счёт № {number} создан ИИ-бухгалтером (документ #{doc_id})"
+        },
+        "tables": {
+          "Услуги": {
+            "Номенклатура_Key": "@item",
+            "Содержание": "$line.name",
+            "Количество": "$line.qty",
+            "Цена": "$line.price",
+            "Сумма": "$line.amount",
+            "СуммаНДС": "$line.vat_amount"
+          }
+        }
+      }
+    ]
+  }
+}
