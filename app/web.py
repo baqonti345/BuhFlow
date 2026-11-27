@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
+from . import bridge, config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
 from .schema import KINDS, STATUSES, normalize
 
 SECRET_FIELDS = {("mail", "imap_password"), ("mail", "smtp_password"), ("onec", "password"), ("ai", "api_key")}
@@ -551,6 +551,47 @@ def api_status(doc_id: int, _: str = Depends(api_auth)):
 
 
 # ---------- страницы ----------
+
+# ---------- мост к 1С (обработка «Подключение BuhFlow») ----------
+
+def local_only(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        raise HTTPException(403, "Мост к 1С доступен только с этого компьютера")
+
+
+@app.post("/api/bridge/hello")
+async def bridge_hello(request: Request, _: None = Depends(local_only)):
+    try:
+        info = json.loads(await request.body() or b"{}")
+    except json.JSONDecodeError:
+        info = {}
+    bridge.hello(info)
+    return {"ok": True, "name": "BuhFlow"}
+
+
+@app.get("/api/bridge/next")
+def bridge_next(wait: float = 1.0, _: None = Depends(local_only)):
+    item = bridge.next_request(wait)
+    if not item:
+        return Response(status_code=204)
+    return item
+
+
+@app.post("/api/bridge/result/{req_id}")
+async def bridge_result(req_id: int, request: Request, _: None = Depends(local_only)):
+    raw = await request.body()
+    try:
+        result = json.loads(raw.decode("utf-8-sig"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        result = {"status": 500, "body": json.dumps({"odata.error": {"message": {"value": "1С вернула неразборчивый ответ"}}})}
+    return {"ok": bridge.put_result(req_id, result)}
+
+
+@app.get("/api/bridge/status")
+def bridge_status(_: dict = Depends(user)):
+    return bridge.status()
+
 
 @app.get("/login")
 def login_page():

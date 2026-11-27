@@ -114,7 +114,7 @@ DEFAULT_SETTINGS = {
              "imap_folder": "INBOX", "smtp_host": "", "smtp_port": 465, "smtp_user": "",
              "smtp_password": "", "from_name": "Бухгалтерия", "poll_minutes": 2,
              "auto_clarify": False, "allowed_senders": ""},
-    "onec": {"enabled": False, "url": "", "user": "", "password": "", "organization_bin": "",
+    "onec": {"enabled": False, "mode": "odata", "url": "", "user": "", "password": "", "organization_bin": "",
              "sync_minutes": 5},
     "rules": {"default_vat": 16, "knp_default": "710", "invoice_due_days": 5,
               "invoice_prefix": "", "invoice_next": 1, "auto_approve": False},

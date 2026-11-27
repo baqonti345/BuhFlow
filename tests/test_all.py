@@ -315,3 +315,53 @@ def test_settings_hide_passwords_and_roles():
     op.post("/api/login", json={"username": "aigul", "password": "buh12345"})
     assert op.get("/api/settings").status_code == 403
     assert op.get("/api/documents").status_code == 200
+
+
+# ---------- мост к 1С (обработка в 1С опрашивает BuhFlow) ----------
+
+def test_bridge_mode_end_to_end():
+    """1С без веб-сервера: «обработка» забирает запросы через /api/bridge и отвечает как OData."""
+    import json as _json
+    import threading
+
+    from app import bridge
+    bridge.reset()
+    fake = Fake1C()
+    stop = threading.Event()
+    # тестовый клиент — не 127.0.0.1, но мост пускает "testclient"
+
+    def one_c():
+        assert client.post("/api/bridge/hello", json={"base": "Тест_BuhFlow"}).status_code == 200
+        while not stop.is_set():
+            r = client.get("/api/bridge/next", params={"wait": 0.2})
+            if r.status_code == 204:
+                continue
+            item = r.json()
+            req = httpx.Request(item["method"], "http://x/odata/standard.odata/" + item["path"],
+                                params=item["query"], content=item["body"].encode())
+            resp = fake(req)
+            client.post(f"/api/bridge/result/{item['id']}",
+                        content=_json.dumps({"status": resp.status_code, "body": resp.content.decode(),
+                                             "content_type": resp.headers.get("content-type", "")}).encode())
+
+    db.set_setting("onec", {"enabled": True, "mode": "bridge", "url": "", "organization_key": fake.org})
+    # пока обработка не запущена — понятная ошибка
+    r = onec.test_connection()
+    assert not r["ok"] and "Подключение BuhFlow" in r["message"]
+    t = threading.Thread(target=one_c, daemon=True)
+    t.start()
+    try:
+        r = onec.test_connection()
+        assert r["ok"], r
+        assert "через обработку" in r["message"] and r["organizations"][0]["name"] == "ТОО Наша"
+        login()
+        assert client.get("/api/bridge/status").json()["online"]
+        sf = {**SUPPLIER_INVOICE, "doc_type": "sf", "number": "СФ-88", "esf_number": "ESF-888"}
+        doc = client.post("/api/documents/manual", json={"kind": "sf_in", "data": sf}).json()
+        d = client.post(f"/api/documents/{doc['id']}/approve").json()
+        assert d["status"] == "sent", d.get("error")
+        assert fake.posts[-1][0] == "Document_ПоступлениеТоваровУслуг"
+    finally:
+        stop.set()
+        t.join(2)
+        db.set_setting("onec", {"enabled": False, "mode": "odata"})

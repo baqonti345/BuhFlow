@@ -10,7 +10,7 @@ from datetime import date
 
 import httpx
 
-from . import db, kz
+from . import bridge, db, kz
 
 EMPTY_REF = "00000000-0000-0000-0000-000000000000"
 
@@ -21,8 +21,17 @@ class OneCError(Exception):
 
 # ---------- подключение ----------
 
+BRIDGE_URL = "http://1c-bridge"
+
+
+def is_bridge(cfg: dict) -> bool:
+    return (cfg.get("mode") or "odata") == "bridge"
+
+
 def _cfg() -> dict:
     cfg = db.get_setting("onec")
+    if is_bridge(cfg):
+        return cfg
     if not cfg.get("url"):
         raise OneCError("Не указан адрес 1С (Настройки → 1С)")
     return cfg
@@ -38,7 +47,9 @@ def base_url(url: str) -> str:
 class Client:
     def __init__(self, cfg: dict | None = None, transport=None):
         cfg = cfg or _cfg()
-        self.url = base_url(cfg["url"])
+        if is_bridge(cfg) and transport is None:
+            transport = bridge.Transport()
+        self.url = base_url(BRIDGE_URL if is_bridge(cfg) else cfg["url"])
         self.http = httpx.Client(auth=(cfg.get("user") or "", cfg.get("password") or ""),
                                  timeout=60, transport=transport,
                                  headers={"Accept": "application/json"})
@@ -63,6 +74,8 @@ class Client:
         try:
             return self._check(self.http.get(f"{self.url}/{path}", params=params))
         except httpx.HTTPError as e:
+            if self.url.startswith(BRIDGE_URL):
+                raise OneCError(f"Нет связи с 1С: {e}")
             raise OneCError(f"Нет связи с 1С ({self.url}): {e}")
 
     def post(self, path: str, body: dict) -> dict:
@@ -368,7 +381,8 @@ def test_connection() -> dict:
         meta = client.metadata()
         orgs = client.list("Catalog_Организации") if "Catalog_Организации" in meta else []
         docs = sorted(n for n in meta if n.startswith("Document_") and "_" not in n[len("Document_"):])
-        return {"ok": True, "message": f"Связь есть. Опубликовано объектов: {len(meta)}",
+        how = "через обработку в 1С" if is_bridge(db.get_setting("onec")) else "по OData"
+        return {"ok": True, "message": f"Связь есть ({how}). Доступно объектов: {len(meta)}",
                 "organizations": [{"key": o["Ref_Key"], "name": o.get("Description", "")} for o in orgs],
                 "documents": docs[:300]}
     except OneCError as e:
