@@ -145,10 +145,12 @@ def _fmt_money(x) -> str:
 
 def context(doc: dict) -> dict:
     d = doc["data"]
-    party = d["seller"] if doc["kind"] in ("invoice_in", "sf_in") else d["buyer"]
+    incoming = doc["kind"] in ("invoice_in", "sf_in")
+    party = d["seller"] if incoming else d["buyer"]
     dt = d.get("date") or ""
     return {
         **d, "party": party, "doc_id": doc["id"], "today": date.today().isoformat(),
+        "contract_kind": "СПоставщиком" if incoming else "СПокупателем",
         "date_ru": ".".join(reversed(dt.split("-"))) if dt else "",
         "total_str": _fmt_money(d.get("total")), "vat_str": _fmt_money(d.get("vat_amount")) if d.get("vat_amount") else "без НДС",
         "turnover_date_or_date": d.get("turnover_date") or d.get("date") or date.today().isoformat(),
@@ -273,7 +275,10 @@ def send(doc: dict, client: Client | None = None) -> list[dict]:
                 continue
             row_props = client.props(f"{entity}_{table}_RowType") or client.props(f"{entity}_{table}")
             rows = []
-            for n, line in enumerate(doc["data"].get("lines") or [], 1):
+            single = cols.get("_rows") == "single"  # одна строка из данных документа, а не по строкам товаров
+            cols = {k: v for k, v in cols.items() if not k.startswith("_")}
+            lines = [{}] if single else (doc["data"].get("lines") or [])
+            for n, line in enumerate(lines, 1):
                 lctx = {**ctx, "line": line}
                 lrefs = dict(refs)
                 if any(v == "@item" for v in cols.values()):
@@ -373,7 +378,7 @@ def check_mapping(client: Client | None = None) -> list[dict]:
                     continue
                 rp = client.props(f"{ent}_{table}_RowType") or client.props(f"{ent}_{table}")
                 for f in cols:
-                    if rp and f not in rp:
+                    if rp and not f.startswith("_") and f not in rp:
                         note("warning", f"{ent}.{table}: нет реквизита «{f}»")
     if not out:
         note("ok", "Сопоставление полностью совпадает с метаданными 1С")

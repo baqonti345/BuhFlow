@@ -177,12 +177,16 @@ def test_approve_creates_unposted_payment_in_1c(fake1c):
     assert d["status"] == "sent", d.get("error")
     # контрагент создан по БИН, платёжка — непроведённая
     entities = [e for e, _ in fake1c.posts]
-    assert entities == ["Catalog_Контрагенты", "Document_ПлатежноеПоручениеИсходящее"]
+    assert entities == ["Catalog_Контрагенты", "Catalog_ДоговорыКонтрагентов", "Document_ПлатежноеПоручениеИсходящее"]
     body = fake1c.posts[-1][1]
     assert body["Posted"] is False and body["СуммаДокумента"] == 34000.0
     assert body["Организация_Key"] == fake1c.org
     assert "Оплата по счёту № 145 от 05.03.2026" in body["НазначениеПлатежа"]
     assert body["КодНазначенияПлатежа"] == "710"
+    # расшифровка платежа — одна строка с договором и суммой
+    assert len(body["РасшифровкаПлатежа"]) == 1
+    assert body["РасшифровкаПлатежа"][0]["СуммаПлатежа"] == 34000.0
+    assert body["РасшифровкаПлатежа"][0]["ДоговорКонтрагента_Key"]
     # бухгалтер провёл в 1С → статус подтягивается
     ref = d["onec"][0]["ref"]
     fake1c.store["Document_ПлатежноеПоручениеИсходящее"][ref]["Posted"] = True
