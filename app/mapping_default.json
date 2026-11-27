@@ -1,12 +1,17 @@
 {
-  "_описание": "Сопоставление полей с 1С через OData. Шаблон для «1С:Бухгалтерия для Казахстана 3.0». Для доработанной конфигурации поправьте имена объектов и реквизитов, затем нажмите «Проверить по метаданным 1С». Значения: $поле — из документа ($party — контрагент, $line — строка), {поле} — шаблон текста, @org — организация, @counterparty / @item / @contract / @account — найденные в 1С ссылки, @prev.0 — первый созданный документ, |datetime — дата в формате 1С.",
-
+  "_описание": "Сопоставление полей с 1С через OData. Шаблон для «1С:Бухгалтерия для Казахстана 3.0». Для доработанной конфигурации поправьте имена объектов и реквизитов, затем нажмите «Проверить по метаданным 1С». Значения: $поле — из документа ($party — контрагент, $line — строка), {поле} — шаблон текста, @org — организация, @counterparty / @item / @contract / @account / @bank / @vat — найденные в 1С ссылки, @prev.0 — первый созданный документ, |datetime — дата в формате 1С.",
   "lookups": {
     "counterparty": {
       "entity": "Catalog_Контрагенты",
       "match": [
-        {"field": "ИдентификационныйКодЛичности", "value": "$party.bin"},
-        {"field": "Description", "value": "$party.name"}
+        {
+          "field": "ИдентификационныйКодЛичности",
+          "value": "$party.bin"
+        },
+        {
+          "field": "Description",
+          "value": "$party.name"
+        }
       ],
       "create": {
         "Description": "$party.name",
@@ -17,14 +22,25 @@
     "bank": {
       "entity": "Catalog_Банки",
       "match": [
-        {"field": "Code", "value": "$party.bik"},
-        {"field": "БИК", "value": "$party.bik"}
+        {
+          "field": "Code",
+          "value": "$party.bik"
+        },
+        {
+          "field": "БИК",
+          "value": "$party.bik"
+        }
       ],
       "create": null
     },
     "account": {
       "entity": "Catalog_БанковскиеСчета",
-      "match": [{"field": "НомерСчета", "value": "$party.iik"}],
+      "match": [
+        {
+          "field": "НомерСчета",
+          "value": "$party.iik"
+        }
+      ],
       "create": {
         "Description": "{party.iik}",
         "Owner_Key": "@counterparty",
@@ -34,7 +50,12 @@
     },
     "contract": {
       "entity": "Catalog_ДоговорыКонтрагентов",
-      "match": [{"field": "Owner_Key", "value": "@counterparty"}],
+      "match": [
+        {
+          "field": "Owner_Key",
+          "value": "@counterparty"
+        }
+      ],
       "create": {
         "Description": "Основной договор",
         "Owner_Key": "@counterparty",
@@ -42,13 +63,30 @@
         "ВидДоговора": "$contract_kind"
       }
     },
+    "vat": {
+      "entity": "Catalog_СтавкиНДС",
+      "match": [
+        {
+          "field": "Description",
+          "value": "$vat_rate_name"
+        }
+      ],
+      "create": null
+    },
     "item": {
       "entity": "Catalog_Номенклатура",
-      "match": [{"field": "Description", "value": "$line.name"}],
-      "create": {"Description": "$line.name", "НаименованиеПолное": "$line.name"}
+      "match": [
+        {
+          "field": "Description",
+          "value": "$line.name"
+        }
+      ],
+      "create": {
+        "Description": "$line.name",
+        "НаименованиеПолное": "$line.name"
+      }
     }
   },
-
   "documents": {
     "invoice_in": [
       {
@@ -72,7 +110,8 @@
             "СуммаВзаиморасчетов": "$total",
             "КурсВзаиморасчетов": 1,
             "КратностьВзаиморасчетов": 1,
-            "СуммаНДС": "$vat_amount"
+            "СуммаНДС": "$vat_amount",
+            "СтавкаНДС_Key": "@vat"
           }
         }
       }
@@ -90,7 +129,8 @@
           "СуммаВключаетНДС": "$prices_include_vat",
           "НомерВходящегоДокумента": "$number",
           "ДатаВходящегоДокумента": "$date|datetime",
-          "Комментарий": "Создано ИИ-бухгалтером из документа #{doc_id}"
+          "Комментарий": "Создано ИИ-бухгалтером из документа #{doc_id}",
+          "УчитыватьНДС": "$has_vat"
         },
         "tables": {
           "Услуги": {
@@ -99,7 +139,8 @@
             "Количество": "$line.qty",
             "Цена": "$line.price",
             "Сумма": "$line.amount",
-            "СуммаНДС": "$line.vat_amount"
+            "СуммаНДС": "$line.vat_amount",
+            "СтавкаНДС_Key": "@vat"
           }
         }
       },
@@ -138,7 +179,8 @@
           "ДоговорКонтрагента_Key": "@contract",
           "СуммаДокумента": "$total",
           "СуммаВключаетНДС": "$prices_include_vat",
-          "Комментарий": "Создано ИИ-бухгалтером из документа #{doc_id}, СФ № {number}"
+          "Комментарий": "Создано ИИ-бухгалтером из документа #{doc_id}, СФ № {number}",
+          "УчитыватьНДС": "$has_vat"
         },
         "tables": {
           "Услуги": {
@@ -147,7 +189,8 @@
             "Количество": "$line.qty",
             "Цена": "$line.price",
             "Сумма": "$line.amount",
-            "СуммаНДС": "$line.vat_amount"
+            "СуммаНДС": "$line.vat_amount",
+            "СтавкаНДС_Key": "@vat"
           }
         }
       },
@@ -184,7 +227,8 @@
           "ДоговорКонтрагента_Key": "@contract",
           "СуммаДокумента": "$total",
           "СуммаВключаетНДС": "$prices_include_vat",
-          "Комментарий": "Счёт № {number} создан ИИ-бухгалтером (документ #{doc_id})"
+          "Комментарий": "Счёт № {number} создан ИИ-бухгалтером (документ #{doc_id})",
+          "УчитыватьНДС": "$has_vat"
         },
         "tables": {
           "Услуги": {
@@ -193,7 +237,8 @@
             "Количество": "$line.qty",
             "Цена": "$line.price",
             "Сумма": "$line.amount",
-            "СуммаНДС": "$line.vat_amount"
+            "СуммаНДС": "$line.vat_amount",
+            "СтавкаНДС_Key": "@vat"
           }
         }
       }

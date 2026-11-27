@@ -151,6 +151,8 @@ def context(doc: dict) -> dict:
     return {
         **d, "party": party, "doc_id": doc["id"], "today": date.today().isoformat(),
         "contract_kind": "СПоставщиком" if incoming else "СПокупателем",
+        "has_vat": bool(d.get("vat_amount")),
+        "vat_rate_name": f"{float(d['vat_rate']):g}%" if d.get("vat_rate") and d.get("vat_amount") else "Без НДС",
         "date_ru": ".".join(reversed(dt.split("-"))) if dt else "",
         "total_str": _fmt_money(d.get("total")), "vat_str": _fmt_money(d.get("vat_amount")) if d.get("vat_amount") else "без НДС",
         "turnover_date_or_date": d.get("turnover_date") or d.get("date") or date.today().isoformat(),
@@ -243,7 +245,7 @@ def send(doc: dict, client: Client | None = None) -> list[dict]:
     lookups = mapping.get("lookups", {})
     log: list[str] = []
     refs = {"org": cfg["organization_key"]}
-    for name in ("counterparty", "bank", "account", "contract"):
+    for name in ("counterparty", "bank", "account", "contract", "vat"):
         refs[name] = _lookup(client, name, lookups.get(name), ctx, refs, log)
     if not refs.get("counterparty"):
         raise OneCError("Не удалось найти или создать контрагента в 1С")
