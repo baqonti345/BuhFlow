@@ -229,7 +229,12 @@ def send(doc: dict, client: Client | None = None) -> list[dict]:
     if not targets:
         raise OneCError(f"Для вида «{doc['kind']}» не настроено сопоставление с 1С")
     if not cfg.get("organization_key"):
-        raise OneCError("Не выбрана организация 1С (Настройки → 1С → Организация)")
+        # единственная организация в базе — выбираем её сами
+        orgs = client.list("Catalog_Организации") if client.has_entity("Catalog_Организации") else []
+        if len(orgs) != 1:
+            raise OneCError("Не выбрана организация 1С (Настройки → 1С → Организация)")
+        cfg = {**cfg, "organization_key": orgs[0]["Ref_Key"], "organization_name": orgs[0].get("Description", "")}
+        db.set_setting("onec", cfg)
 
     created = list(doc.get("onec") or [])  # при повторной отправке не создаём дубли
     ctx = context(doc)

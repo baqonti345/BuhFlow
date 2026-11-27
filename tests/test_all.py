@@ -350,6 +350,11 @@ def test_bridge_mode_end_to_end():
     assert not r["ok"] and "Подключение BuhFlow" in r["message"]
     t = threading.Thread(target=one_c, daemon=True)
     t.start()
+    import time as _time
+    for _ in range(50):
+        if bridge.online():
+            break
+        _time.sleep(0.05)
     try:
         r = onec.test_connection()
         assert r["ok"], r
