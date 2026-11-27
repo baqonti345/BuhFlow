@@ -30,6 +30,11 @@ def normalize_iik(value) -> str:
     return re.sub(r"[\s-]", "", str(value or "")).upper()
 
 
+def iik_format_ok(value) -> bool:
+    """Формат ИИК верный (KZ + 18 символов), без проверки контрольных цифр."""
+    return bool(re.fullmatch(r"KZ\d{2}[0-9A-Z]{16}", normalize_iik(value)))
+
+
 def check_iik(value) -> bool:
     """ИИК (IBAN Казахстана): KZ + 2 контрольные цифры + 16 символов, проверка по модулю 97."""
     s = normalize_iik(value)

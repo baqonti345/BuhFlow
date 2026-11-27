@@ -37,7 +37,14 @@ def check(doc_id: int, kind: str, data: dict) -> list[dict]:
         if p.get("bin") and not kz.check_bin(p["bin"]):
             issues.append(_issue("error", f"{side}.bin", f"БИН/ИИН {title} {p['bin']} не проходит проверку контрольного разряда"))
         if p.get("iik") and not kz.check_iik(p["iik"]):
-            issues.append(_issue("error", f"{side}.iik", f"ИИК {title} {p['iik']} некорректный (ожидается KZ + 18 символов)"))
+            # ошибка — только счёт, на который мы платим (поставщик во входящих); остальное — предупреждение
+            level = "error" if side == "seller" and kind in ("invoice_in", "sf_in") else "warning"
+            if kz.iik_format_ok(p["iik"]):
+                text = (f"ИИК {title} {p['iik']} не проходит проверку контрольных цифр — "
+                        "вероятно, опечатка, сверьте со счётом")
+            else:
+                text = f"ИИК {title} {p['iik']} неверного формата: нужно KZ и ещё 18 символов (всего 20)"
+            issues.append(_issue(level, f"{side}.iik", text))
         if p.get("bik") and not kz.check_bik(p["bik"]):
             issues.append(_issue("warning", f"{side}.bik", f"БИК {title} «{p['bik']}» нестандартный (ожидается 8 символов, например HSBKKZKX)"))
         if p.get("kbe") and not kz.check_kbe(p["kbe"]):

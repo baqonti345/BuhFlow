@@ -11,7 +11,7 @@ import httpx  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import db, invoice_pdf, kz, llm, mail, onec, pipeline, validate, worker  # noqa: E402
+from app import db, invoice_pdf, kz, llm, mail, onec, pipeline, schema, validate, worker  # noqa: E402
 from app.web import app  # noqa: E402
 from tests.fake1c import Fake1C  # noqa: E402
 
@@ -375,3 +375,15 @@ def test_bridge_mode_end_to_end():
         stop.set()
         t.join(2)
         db.set_setting("onec", {"enabled": False, "mode": "odata"})
+
+
+def test_iik_messages():
+    """Опечатка в ИИК клиента — предупреждение с понятным текстом; ИИК поставщика, которому платим, — ошибка."""
+    from app import validate
+    data = schema.normalize({**SUPPLIER_INVOICE, "buyer": {"name": "ТОО Клиент", "bin": "080140005553", "iik": "KZ123456789987654321"}})
+    out = validate.check(0, "invoice_out", data)
+    iss = [i for i in out if i["field"] == "buyer.iik"]
+    assert iss and iss[0]["level"] == "warning" and "контрольных цифр" in iss[0]["text"]
+    data = schema.normalize({**SUPPLIER_INVOICE, "seller": {**SUPPLIER_INVOICE["seller"], "iik": "KZ12"}})
+    iss = [i for i in validate.check(0, "invoice_in", data) if i["field"] == "seller.iik"]
+    assert iss and iss[0]["level"] == "error" and "формата" in iss[0]["text"]
