@@ -243,7 +243,7 @@ def send(doc: dict, client: Client | None = None) -> list[dict]:
     lookups = mapping.get("lookups", {})
     log: list[str] = []
     refs = {"org": cfg["organization_key"]}
-    for name in ("counterparty", "account", "contract"):
+    for name in ("counterparty", "bank", "account", "contract"):
         refs[name] = _lookup(client, name, lookups.get(name), ctx, refs, log)
     if not refs.get("counterparty"):
         raise OneCError("Не удалось найти или создать контрагента в 1С")

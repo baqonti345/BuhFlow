@@ -177,7 +177,8 @@ def test_approve_creates_unposted_payment_in_1c(fake1c):
     assert d["status"] == "sent", d.get("error")
     # контрагент создан по БИН, платёжка — непроведённая
     entities = [e for e, _ in fake1c.posts]
-    assert entities == ["Catalog_Контрагенты", "Catalog_ДоговорыКонтрагентов", "Document_ПлатежноеПоручениеИсходящее"]
+    assert entities == ["Catalog_Контрагенты", "Catalog_БанковскиеСчета", "Catalog_ДоговорыКонтрагентов",
+                        "Document_ПлатежноеПоручениеИсходящее"]
     body = fake1c.posts[-1][1]
     assert body["Posted"] is False and body["СуммаДокумента"] == 34000.0
     assert body["Организация_Key"] == fake1c.org

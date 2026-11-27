@@ -158,4 +158,20 @@ def normalize(raw: dict | None) -> dict:
     data["currency"] = (str(data["currency"] or "KZT").strip().upper()
                         .replace("ТГ", "KZT").replace("ТЕНГЕ", "KZT").replace("₸", "KZT")) or "KZT"
     data["prices_include_vat"] = bool(raw.get("prices_include_vat", True))
+    # Цены с НДС или без — проверяем арифметикой, ИИ здесь часто ошибается
+    lines_sum = round(sum(l["amount"] for l in lines), 2)
+    if lines and data["vat_amount"] and data["total"]:
+        if abs(lines_sum - data["total"]) <= 0.05:
+            data["prices_include_vat"] = True
+        elif abs(lines_sum + data["vat_amount"] - data["total"]) <= 0.05:
+            data["prices_include_vat"] = False
+    # НДС по строкам, если ИИ его не указал
+    rate = data["vat_rate"]
+    if rate and data["vat_amount"] and not any(l["vat_amount"] for l in lines):
+        for l in lines:
+            l["vat_amount"] = round(l["amount"] * rate / (100 + rate) if data["prices_include_vat"]
+                                    else l["amount"] * rate / 100, 2)
+        diff = round(data["vat_amount"] - sum(l["vat_amount"] for l in lines), 2)
+        if abs(diff) <= 0.05:  # копейки округления — на последнюю строку
+            lines[-1]["vat_amount"] = round(lines[-1]["vat_amount"] + diff, 2)
     return data

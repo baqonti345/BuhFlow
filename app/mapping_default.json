@@ -14,10 +14,23 @@
         "ИдентификационныйКодЛичности": "$party.bin"
       }
     },
+    "bank": {
+      "entity": "Catalog_Банки",
+      "match": [
+        {"field": "Code", "value": "$party.bik"},
+        {"field": "БИК", "value": "$party.bik"}
+      ],
+      "create": null
+    },
     "account": {
       "entity": "Catalog_БанковскиеСчета",
       "match": [{"field": "НомерСчета", "value": "$party.iik"}],
-      "create": null
+      "create": {
+        "Description": "{party.iik}",
+        "Owner_Key": "@counterparty",
+        "НомерСчета": "$party.iik",
+        "Банк_Key": "@bank"
+      }
     },
     "contract": {
       "entity": "Catalog_ДоговорыКонтрагентов",
