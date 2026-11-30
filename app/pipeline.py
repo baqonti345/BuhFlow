@@ -2,7 +2,7 @@
 from datetime import date, timedelta
 
 from . import db, extract, kz, llm, validate
-from .schema import normalize
+from .schema import INCOMING, OUTGOING, normalize
 
 
 def detect_kind(data: dict) -> str:
@@ -13,8 +13,8 @@ def detect_kind(data: dict) -> str:
         return "invoice_out"
     if t == "invoice":
         return "invoice_out" if seller_is_us else "invoice_in"
-    if t == "sf":
-        return "sf_out" if seller_is_us else "sf_in"
+    if t in ("sf", "avr", "waybill"):
+        return f"{t}_out" if seller_is_us else f"{t}_in"
     return "unknown"
 
 
@@ -23,7 +23,7 @@ def fill_our_side(kind: str, data: dict) -> dict:
     company = db.get_setting("company")
     rules = db.get_setting("rules")
     ours = {k: company.get(k, "") for k in ("name", "bin", "iik", "bik", "bank", "kbe", "address")}
-    side = "seller" if kind in ("sf_out", "invoice_out") else "buyer"
+    side = "seller" if kind in OUTGOING else "buyer"
     for k, v in ours.items():
         if v and not data[side].get(k):
             data[side][k] = kz.digits(v) if k == "bin" else v
@@ -83,7 +83,7 @@ def process(doc: dict) -> None:
         if prev.get("_edited"):
             data = merge(data, prev)
         kind = doc["kind"] if doc.get("kind") not in (None, "", "unknown") and prev.get("_kind_locked") else detect_kind(data)
-        if kind in ("invoice_out", "sf_out", "invoice_in", "sf_in"):
+        if kind in INCOMING + OUTGOING:
             data = fill_our_side(kind, data)
         db.update_document(doc_id, ai_raw=raw[:20000], error="")
         issues = evaluate(doc_id, kind, data)

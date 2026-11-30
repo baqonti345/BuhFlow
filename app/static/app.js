@@ -83,7 +83,7 @@ async function listView(status, title, withUpload = false) {
 
 function row(d) {
   const data = d.data || {};
-  const party = ['invoice_in', 'sf_in'].includes(d.kind) ? data.seller : data.buyer;
+  const party = (ME.incoming || []).includes(d.kind) ? data.seller : data.buyer;
   const errs = (d.issues || []).filter((i) => i.level === 'error').length;
   return `<tr data-id="${d.id}"><td class="muted">${d.id}</td>
     <td>${badge(d.status)}${errs && ['review', 'error'].includes(d.status) ? `<div class="small" style="color:var(--red)">ошибок: ${errs}</div>` : ''}</td>
@@ -134,7 +134,7 @@ async function docView(id) {
     : `<pre>${esc(d.text || d.extra_text || 'Нет файла')}</pre>`;
 
   const kindSel = `<select class="in" id="kind" ${locked ? 'disabled' : ''}>${Object.entries(ME.kinds).map(([k, v]) => `<option value="${k}" ${k === d.kind ? 'selected' : ''}>${v}</option>`).join('')}</select>`;
-  const isSf = ['sf_in', 'sf_out'].includes(d.kind), isInv = ['invoice_in', 'invoice_out'].includes(d.kind);
+  const isSf = (ME.with_turnover || []).includes(d.kind), isInv = (ME.with_due || []).includes(d.kind);
 
   $('#main').innerHTML = `
   <div class="top"><button class="btn" id="back">← Назад</button><h1>Документ #${d.id}</h1>${badge(d.status)}<div class="grow"></div>

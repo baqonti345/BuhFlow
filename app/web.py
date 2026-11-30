@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import bridge, config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
-from .schema import KINDS, STATUSES, normalize
+from .schema import INCOMING, KINDS, STATUSES, WITH_DUE, WITH_TURNOVER, normalize
 
 SECRET_FIELDS = {("mail", "imap_password"), ("mail", "smtp_password"), ("onec", "password"), ("ai", "api_key")}
 MASK = "••••••"
@@ -94,7 +94,7 @@ def logout(request: Request):
 
 @app.get("/api/me")
 def me(u: dict = Depends(user)):
-    return {**u, "kinds": KINDS, "statuses": STATUSES, "worker": worker.state,
+    return {**u, "kinds": KINDS, "incoming": INCOMING, "with_turnover": WITH_TURNOVER, "with_due": WITH_DUE, "statuses": STATUSES, "worker": worker.state,
             "onec_enabled": db.get_setting("onec").get("enabled"),
             "company_set": bool(db.get_setting("company").get("bin"))}
 
@@ -350,7 +350,7 @@ def export(status: str = "approved,sent,posted", _: dict = Depends(user)):
         data = d["data"] or {}
         if not data:
             continue
-        party = data["seller"] if d["kind"] in ("invoice_in", "sf_in") else data["buyer"]
+        party = data["seller"] if d["kind"] in INCOMING else data["buyer"]
         ws.append([d["id"], KINDS.get(d["kind"]), STATUSES.get(d["status"]), data.get("number"), data.get("date"),
                    party.get("name"), party.get("bin"), party.get("iik"), party.get("bik"), data.get("total"),
                    data.get("vat_amount"), data.get("vat_rate"), data.get("knp"), data.get("purpose"),

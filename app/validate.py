@@ -5,7 +5,7 @@
 предупреждения (warning) — повод присмотреться.
 """
 from . import db, kz
-from .schema import FIELD_NAMES, REQUIRED, get_path
+from .schema import FIELD_NAMES, INCOMING, OUTGOING, REQUIRED, get_path
 
 
 def _issue(level: str, field: str, text: str) -> dict:
@@ -38,7 +38,7 @@ def check(doc_id: int, kind: str, data: dict) -> list[dict]:
             issues.append(_issue("error", f"{side}.bin", f"БИН/ИИН {title} {p['bin']} не проходит проверку контрольного разряда"))
         if p.get("iik") and not kz.check_iik(p["iik"]):
             # ошибка — только счёт, на который мы платим (поставщик во входящих); остальное — предупреждение
-            level = "error" if side == "seller" and kind in ("invoice_in", "sf_in") else "warning"
+            level = "error" if side == "seller" and kind in INCOMING else "warning"
             if kz.iik_format_ok(p["iik"]):
                 text = (f"ИИК {title} {p['iik']} не проходит проверку контрольных цифр — "
                         "вероятно, опечатка, сверьте со счётом")
@@ -54,9 +54,9 @@ def check(doc_id: int, kind: str, data: dict) -> list[dict]:
     our = kz.digits(company.get("bin"))
     if our:
         sides = {data["seller"].get("bin"), data["buyer"].get("bin")}
-        if kind in ("invoice_in", "sf_in") and data["buyer"].get("bin") and data["buyer"]["bin"] != our:
+        if kind in INCOMING and data["buyer"].get("bin") and data["buyer"]["bin"] != our:
             issues.append(_issue("warning", "buyer.bin", "Покупатель в документе — не наша компания. Проверьте, нам ли выставлен документ"))
-        if kind in ("sf_out", "invoice_out") and data["seller"].get("bin") and data["seller"]["bin"] != our:
+        if kind in OUTGOING and data["seller"].get("bin") and data["seller"]["bin"] != our:
             issues.append(_issue("warning", "seller.bin", "Продавец в документе — не наша компания"))
         if our not in sides and kind != "invoice_out" and any(sides - {""}):
             issues.append(_issue("warning", "kind", "БИН нашей компании не найден в документе"))
@@ -95,7 +95,7 @@ def check(doc_id: int, kind: str, data: dict) -> list[dict]:
         issues.append(_issue("warning", "knp", "КНП должен состоять из 3 цифр"))
 
     # дубли
-    party = data["seller"]["bin"] if kind in ("invoice_in", "sf_in") else data["buyer"]["bin"]
+    party = data["seller"]["bin"] if kind in INCOMING else data["buyer"]["bin"]
     dups = db.find_duplicates(doc_id, party, data.get("number", ""), data.get("date", ""), data.get("total", 0))
     if dups:
         issues.append(_issue("error", "number", "Похоже на дубль документа №" + ", №".join(map(str, dups))))

@@ -11,6 +11,7 @@ from datetime import date
 import httpx
 
 from . import bridge, db, kz
+from .schema import INCOMING
 
 EMPTY_REF = "00000000-0000-0000-0000-000000000000"
 
@@ -145,7 +146,7 @@ def _fmt_money(x) -> str:
 
 def context(doc: dict) -> dict:
     d = doc["data"]
-    incoming = doc["kind"] in ("invoice_in", "sf_in")
+    incoming = doc["kind"] in INCOMING
     party = d["seller"] if incoming else d["buyer"]
     dt = d.get("date") or ""
     return {
@@ -283,8 +284,9 @@ def send(doc: dict, client: Client | None = None) -> list[dict]:
             for n, line in enumerate(lines, 1):
                 lctx = {**ctx, "line": line}
                 lrefs = dict(refs)
-                if any(v == "@item" for v in cols.values()):
-                    lrefs["item"] = _lookup(client, "item", lookups.get("item"), lctx, refs, log)
+                for v in cols.values():  # справочники по строке: @item (услуги), @goods (товары)
+                    if isinstance(v, str) and v.startswith("@") and v[1:] in lookups and v[1:] not in refs:
+                        lrefs[v[1:]] = _lookup(client, v[1:], lookups.get(v[1:]), lctx, refs, log)
                 row = {"LineNumber": str(n)}
                 for field, s in cols.items():
                     v = resolve(s, lctx, lrefs)

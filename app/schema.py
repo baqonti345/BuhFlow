@@ -6,8 +6,19 @@ KINDS = {
     "sf_in": "Счёт-фактура от поставщика",
     "sf_out": "Наш счёт-фактура (реализация)",
     "invoice_out": "Счёт на оплату клиенту",
+    "avr_in": "Акт выполненных работ от поставщика",
+    "avr_out": "Наш акт выполненных работ",
+    "waybill_in": "Накладная от поставщика (товары)",
+    "waybill_out": "Наша накладная (товары)",
     "unknown": "Не определён",
 }
+
+# Документы от поставщиков (контрагент — продавец) и наши (контрагент — покупатель)
+INCOMING = ("invoice_in", "sf_in", "avr_in", "waybill_in")
+OUTGOING = ("invoice_out", "sf_out", "avr_out", "waybill_out")
+# Документы с датой оборота и номером ЭСФ / со сроком оплаты
+WITH_TURNOVER = ("sf_in", "sf_out")
+WITH_DUE = ("invoice_in", "invoice_out")
 
 STATUSES = {
     "new": "Новый",
@@ -27,6 +38,10 @@ REQUIRED = {
     "sf_in": ["number", "date", "seller.name", "seller.bin", "buyer.bin", "lines", "total"],
     "sf_out": ["number", "date", "buyer.name", "buyer.bin", "lines", "total"],
     "invoice_out": ["buyer.name", "buyer.bin", "lines", "total"],
+    "avr_in": ["number", "date", "seller.name", "seller.bin", "lines", "total"],
+    "avr_out": ["number", "date", "buyer.name", "buyer.bin", "lines", "total"],
+    "waybill_in": ["number", "date", "seller.name", "seller.bin", "lines", "total"],
+    "waybill_out": ["number", "date", "buyer.name", "buyer.bin", "lines", "total"],
 }
 
 FIELD_NAMES = {

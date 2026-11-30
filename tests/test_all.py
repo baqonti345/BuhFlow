@@ -387,3 +387,35 @@ def test_iik_messages():
     data = schema.normalize({**SUPPLIER_INVOICE, "seller": {**SUPPLIER_INVOICE["seller"], "iik": "KZ12"}})
     iss = [i for i in validate.check(0, "invoice_in", data) if i["field"] == "seller.iik"]
     assert iss and iss[0]["level"] == "error" and "формата" in iss[0]["text"]
+
+
+def test_avr_and_waybill_kinds():
+    """Акты и накладные: вид определяется по тому, кто продавец; для каждого вида есть сопоставление с 1С."""
+    our = db.get_setting("company")["bin"]
+    for t in ("avr", "waybill"):
+        incoming = schema.normalize({"doc_type": t, "seller": {"bin": "080140005553"}, "buyer": {"bin": our}})
+        outgoing = schema.normalize({"doc_type": t, "seller": {"bin": our}, "buyer": {"bin": "080140005553"}})
+        assert pipeline.detect_kind(incoming) == f"{t}_in"
+        assert pipeline.detect_kind(outgoing) == f"{t}_out"
+    mapping = db.get_mapping()
+    for kind in ("avr_in", "avr_out", "waybill_in", "waybill_out"):
+        assert kind in schema.KINDS and kind in schema.REQUIRED
+        assert mapping["documents"][kind][0]["entity"].startswith("Document_")
+    assert mapping["documents"]["waybill_in"][0]["tables"]["Товары"]["Номенклатура_Key"] == "@goods"
+    assert mapping["lookups"]["goods"]["create"]["Услуга"] is False
+
+
+def test_avr_in_goes_to_1c():
+    """Акт от поставщика создаёт в 1С поступление услуг (без счёта-фактуры)."""
+    fake = Fake1C()
+    db.set_setting("onec", {"enabled": True, "mode": "odata", "url": "http://1c.local/base", "organization_key": fake.org})
+    try:
+        login()
+        avr = {**SUPPLIER_INVOICE, "doc_type": "avr", "number": "АВР-12"}
+        doc = client.post("/api/documents/manual", json={"kind": "avr_in", "data": avr}).json()
+        d = onec.send(db.get_document(doc["id"]), onec.Client(transport=httpx.MockTransport(fake)))
+        assert [o["entity"] for o in d] == ["Document_ПоступлениеТоваровУслуг"]
+        body = fake.posts[-1][1]
+        assert "Акт № АВР-12" in body["Комментарий"]
+    finally:
+        db.set_setting("onec", {"enabled": False, "mode": "odata"})
