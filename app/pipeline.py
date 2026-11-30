@@ -5,6 +5,27 @@ from . import db, extract, kz, llm, validate
 from .schema import INCOMING, OUTGOING, normalize
 
 
+IDENTITY = ("name", "bin", "address")
+
+
+def fix_sides(data: dict) -> dict:
+    """ИИ иногда путает стороны: ставит нашу компанию продавцом, а реквизиты банка — поставщика.
+
+    Банковские реквизиты в документе всегда принадлежат продавцу (бенефициару). Если у «продавца»
+    наш БИН, но чужой ИИК, а «покупатель» — не мы, — меняем местами название, БИН и адрес."""
+    company = db.get_setting("company")
+    our_bin, our_iik = kz.digits(company.get("bin")), kz.normalize_iik(company.get("iik") or "")
+    s, b = data["seller"], data["buyer"]
+    if not our_bin or s.get("bin") != our_bin or b.get("bin") in ("", our_bin):
+        return data
+    seller_iik = kz.normalize_iik(s.get("iik") or "")
+    if seller_iik and our_iik and seller_iik != our_iik:
+        for k in IDENTITY:
+            s[k], b[k] = b.get(k, ""), s.get(k, "")
+        data.setdefault("_notes", []).append("Стороны документа поменяны местами: ИИК принадлежит поставщику")
+    return data
+
+
 def detect_kind(data: dict) -> str:
     our = kz.digits(db.get_setting("company").get("bin"))
     t = data.get("doc_type")
@@ -77,7 +98,9 @@ def process(doc: dict) -> None:
         if not text.strip() and not images and not doc.get("extra_text"):
             raise llm.AIError("В документе нет текста и изображений")
         raw_data, raw = llm.recognize(text, images, doc.get("extra_text") or "")
-        data = normalize(raw_data)
+        data = fix_sides(normalize(raw_data))
+        for note in data.pop("_notes", []):
+            db.log(doc_id, "Исправлено", note)
         # данные, которые человек уже поправил, не затираем
         prev = doc.get("data") or {}
         if prev.get("_edited"):

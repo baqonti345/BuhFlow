@@ -449,3 +449,19 @@ def test_send_to_1c_once_when_raced():
     finally:
         onec.Client = orig
         db.set_setting("onec", {"enabled": False, "mode": "odata"})
+
+
+def test_fix_swapped_sides():
+    """ИИ поставил нас продавцом, но ИИК — поставщика: стороны меняются местами."""
+    our = db.get_setting("company")
+    data = schema.normalize({"doc_type": "waybill",
+                             "seller": {"name": our["name"], "bin": our["bin"], "iik": "KZ18722S000012345678"},
+                             "buyer": {"name": "ТОО «КанцМир»", "bin": "080140005553"}})
+    data = pipeline.fix_sides(data)
+    assert data["seller"]["bin"] == "080140005553" and data["buyer"]["bin"] == our["bin"]
+    assert data["seller"]["iik"] == "KZ18722S000012345678"
+    assert pipeline.detect_kind(data) == "waybill_in"
+    # наш собственный счёт с нашим ИИК не трогаем
+    ours = schema.normalize({"doc_type": "invoice", "seller": {"bin": our["bin"], "iik": our.get("iik", "")},
+                             "buyer": {"bin": "080140005553"}})
+    assert pipeline.fix_sides(ours)["seller"]["bin"] == our["bin"]
