@@ -1,6 +1,7 @@
 """Проверка всей цепочки без настоящих Ollama и 1С. Запуск: python -m pytest tests -q"""
 import os
 import tempfile
+import time
 from email.message import EmailMessage
 
 os.environ["BUH_DATA_DIR"] = tempfile.mkdtemp()
@@ -418,4 +419,33 @@ def test_avr_in_goes_to_1c():
         body = fake.posts[-1][1]
         assert "Акт № АВР-12" in body["Комментарий"]
     finally:
+        db.set_setting("onec", {"enabled": False, "mode": "odata"})
+
+
+def test_send_to_1c_once_when_raced():
+    """Одобрение и фоновая отправка одновременно — документ создаётся в 1С один раз."""
+    import threading
+    fake = Fake1C()
+    db.set_setting("onec", {"enabled": True, "mode": "odata", "url": "http://1c.local/base", "organization_key": fake.org})
+    orig = onec.Client
+
+    def slow_client(*a, **kw):
+        def handler(req):
+            if req.method == "POST":
+                time.sleep(0.2)
+            return fake(req)
+        return orig(*a, **{**kw, "transport": httpx.MockTransport(handler)})
+    onec.Client = slow_client
+    try:
+        login()
+        doc = client.post("/api/documents/manual", json={"kind": "avr_in", "data": {**SUPPLIER_INVOICE, "number": "АВР-77"}}).json()
+        db.update_document(doc["id"], status="approved")
+        before = len(fake.posts)
+        ts = [threading.Thread(target=worker.send_to_1c, args=(db.get_document(doc["id"]),)) for _ in range(2)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        docs = [p for p in fake.posts[before:] if p[0] == "Document_ПоступлениеТоваровУслуг"]
+        assert len(docs) == 1 and db.get_document(doc["id"])["status"] == "sent"
+    finally:
+        onec.Client = orig
         db.set_setting("onec", {"enabled": False, "mode": "odata"})

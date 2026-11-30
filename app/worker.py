@@ -10,8 +10,22 @@ _last = {"mail": 0.0, "sync": 0.0}
 state = {"running": False, "last_error": "", "last_mail": "", "last_sync": ""}
 
 
+_send_lock = threading.Lock()
+
+
 def send_to_1c(doc: dict, who: str = "система") -> dict:
-    """Отправляет одобренный документ в 1С. Возвращает обновлённый документ."""
+    """Отправляет одобренный документ в 1С. Возвращает обновлённый документ.
+
+    Кнопка «Одобрить» и фоновая отправка могут сработать одновременно — по одному
+    документу за раз и с перечиткой статуса, чтобы в 1С не появилось двух копий."""
+    with _send_lock:
+        doc = db.get_document(doc["id"])
+        if doc["status"] not in ("approved", "error"):
+            return doc
+        return _send(doc, who)
+
+
+def _send(doc: dict, who: str) -> dict:
     try:
         created = onec.send(doc)
         main = next((c for c in created if c.get("ref")), {})
