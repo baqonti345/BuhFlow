@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS mail_sent (
 CREATE TABLE IF NOT EXISTS users (
     username TEXT PRIMARY KEY,
     name     TEXT DEFAULT '',
-    role     TEXT NOT NULL DEFAULT 'operator',   -- admin / operator
+    role     TEXT NOT NULL DEFAULT 'operator',   -- admin / operator / sales / lawyer
     pw_hash  TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 """
+
+
+# admin — всё; operator — бухгалтерия; sales и lawyer — модуль договоров
+ROLES = ("admin", "operator", "sales", "lawyer")
 
 
 class UserError(Exception):
@@ -91,6 +95,9 @@ def init() -> str | None:
     """Создаёт таблицы и администратора. Возвращает сгенерированный пароль (если создан)."""
     with connect() as con:
         con.executescript(SCHEMA)
+    from . import ct_store  # модуль договоров: свои таблицы
+    ct_store.init()
+    with connect() as con:
         if con.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
             return None
     password = config.ADMIN_PASSWORD or secrets.token_urlsafe(8)
@@ -170,8 +177,8 @@ def add_user(username: str, password: str, role: str = "operator", name: str = "
         raise UserError("Укажите логин")
     if len(password) < 6:
         raise UserError("Пароль должен быть не короче 6 символов")
-    if role not in ("admin", "operator"):
-        raise UserError("Роль: admin или operator")
+    if role not in ROLES:
+        raise UserError("Роль: " + ", ".join(ROLES))
     with connect() as con:
         con.execute(
             "INSERT INTO users(username,name,role,pw_hash) VALUES(?,?,?,?) "

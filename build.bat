@@ -10,6 +10,7 @@ pyinstaller --noconfirm --clean --onedir --name BuhFlow ^
   --add-data "app\static;app\static" ^
   --add-data "app\mapping_default.json;app" ^
   --collect-all pypdfium2 ^
+  --collect-data docx ^
   --hidden-import uvicorn.logging --hidden-import uvicorn.loops.auto ^
   --hidden-import uvicorn.protocols.http.auto --hidden-import uvicorn.protocols.websockets.auto ^
   --hidden-import uvicorn.lifespan.on ^
