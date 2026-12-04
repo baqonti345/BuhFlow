@@ -11,15 +11,25 @@
 <div class="app">
   <aside id="nav">
     <div class="logo">🧾 BuhFlow<small>ИИ-бухгалтер для 1С</small></div>
-    <button data-v="queue" class="active">На проверку <span class="cnt hot" id="c-review"></span></button>
-    <button data-v="all">Все документы</button>
-    <button data-v="clarify">Ждут уточнения <span class="cnt" id="c-clarify"></span></button>
-    <button data-v="errors">Ошибки <span class="cnt" id="c-error"></span></button>
-    <div class="sep"></div>
-    <button data-v="invoice">＋ Счёт клиенту</button>
-    <button data-v="manual">＋ Документ вручную</button>
-    <div class="sep"></div>
-    <button data-v="log">Журнал</button>
+    <div data-roles="admin,operator">
+      <div class="navh">Бухгалтерия</div>
+      <button data-v="queue" class="active">На проверку <span class="cnt hot" id="c-review"></span></button>
+      <button data-v="all">Все документы</button>
+      <button data-v="clarify">Ждут уточнения <span class="cnt" id="c-clarify"></span></button>
+      <button data-v="errors">Ошибки <span class="cnt" id="c-error"></span></button>
+      <button data-v="invoice">＋ Счёт клиенту</button>
+      <button data-v="manual">＋ Документ вручную</button>
+      <div class="sep"></div>
+    </div>
+    <div data-roles="admin,sales,lawyer">
+      <div class="navh">Договоры</div>
+      <button data-v="ct-list">Договоры <span class="cnt hot" id="c-ct"></span></button>
+      <button data-v="ct-new" data-roles="admin,sales">＋ Новый договор</button>
+      <button data-v="ct-clients">Клиенты</button>
+      <button data-v="ct-dirs">Справочники</button>
+      <div class="sep"></div>
+    </div>
+    <button data-v="log" data-roles="admin,operator">Журнал</button>
     <button data-v="settings" id="navSettings">Настройки</button>
     <div class="foot" id="who"></div>
   </aside>
@@ -27,6 +37,7 @@
 </div>
 <div class="modal-bg" id="modalBg"><div class="modal" id="modal"></div></div>
 <div id="toast"></div>
+<script src="/static/contracts.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

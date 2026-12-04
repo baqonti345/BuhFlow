@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import bridge, config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
+from . import bridge, config, ct_logic, ct_web, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
 from .schema import INCOMING, KINDS, STATUSES, WITH_DUE, WITH_TURNOVER, normalize
 
 SECRET_FIELDS = {("mail", "imap_password"), ("mail", "smtp_password"), ("onec", "password"), ("ai", "api_key")}
@@ -23,6 +23,7 @@ MASK = "••••••"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init()
+    ct_logic.ensure_demo()
     if config.WORKER:
         worker.start()
     yield
@@ -33,6 +34,7 @@ app = FastAPI(title="ИИ-бухгалтер", lifespan=lifespan, docs_url=None,
 app.add_middleware(SessionMiddleware, secret_key=config.secret_key(), session_cookie="buh_session",
                    max_age=60 * 60 * 12, same_site="lax")
 app.mount("/static", StaticFiles(directory=config.STATIC_DIR), name="static")
+app.include_router(ct_web.router)
 
 
 @app.exception_handler(db.UserError)
@@ -49,6 +51,13 @@ def user(request: Request) -> dict:
     u = request.session.get("user")
     if not u:
         raise HTTPException(401, "Нужно войти")
+    return u
+
+
+def acc_user(u: dict = Depends(user)) -> dict:
+    """Бухгалтерия: администратор и бухгалтер (сейлзам и юристам — только договоры)."""
+    if u["role"] not in ("admin", "operator"):
+        raise HTTPException(403, "Раздел бухгалтерии недоступен для вашей роли")
     return u
 
 
@@ -94,7 +103,7 @@ def logout(request: Request):
 
 @app.get("/api/me")
 def me(u: dict = Depends(user)):
-    return {**u, "kinds": KINDS, "incoming": INCOMING, "with_turnover": WITH_TURNOVER, "with_due": WITH_DUE, "statuses": STATUSES, "worker": worker.state,
+    return {**u, "roles": ct_web.ROLES, "kinds": KINDS, "incoming": INCOMING, "with_turnover": WITH_TURNOVER, "with_due": WITH_DUE, "statuses": STATUSES, "worker": worker.state,
             "onec_enabled": db.get_setting("onec").get("enabled"),
             "company_set": bool(db.get_setting("company").get("bin"))}
 
@@ -102,12 +111,12 @@ def me(u: dict = Depends(user)):
 # ---------- документы ----------
 
 @app.get("/api/documents")
-def documents(status: str = "", kind: str = "", q: str = "", _: dict = Depends(user)):
+def documents(status: str = "", kind: str = "", q: str = "", _: dict = Depends(acc_user)):
     return db.list_documents(status=status, kind=kind, q=q)
 
 
 @app.get("/api/counts")
-def counts(_: dict = Depends(user)):
+def counts(_: dict = Depends(acc_user)):
     return db.counts()
 
 
@@ -120,7 +129,7 @@ def _save_upload(f: UploadFile, content: bytes) -> Path:
 
 
 @app.post("/api/documents/upload")
-async def upload(files: list[UploadFile] = File(...), u: dict = Depends(user)):
+async def upload(files: list[UploadFile] = File(...), u: dict = Depends(acc_user)):
     ids = []
     for f in files:
         content = await f.read()
@@ -148,7 +157,7 @@ def _prepare(kind: str, raw: dict, old: dict | None = None) -> dict:
 
 
 @app.post("/api/documents/manual")
-def manual(body: DocIn, u: dict = Depends(user)):
+def manual(body: DocIn, u: dict = Depends(acc_user)):
     kind = body.kind if body.kind in KINDS else "unknown"
     if kind == "invoice_out" and not body.data.get("number"):
         body.data["number"] = db.next_invoice_number()
@@ -172,12 +181,12 @@ def _full(doc_id: int) -> dict:
 
 
 @app.get("/api/documents/{doc_id}")
-def document(doc_id: int, _: dict = Depends(user)):
+def document(doc_id: int, _: dict = Depends(acc_user)):
     return _full(doc_id)
 
 
 @app.get("/api/documents/{doc_id}/file")
-def document_file(doc_id: int, _: dict = Depends(user)):
+def document_file(doc_id: int, _: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if not doc or not doc.get("file_path") or not Path(doc["file_path"]).exists():
         raise HTTPException(404, "Файла нет")
@@ -188,7 +197,7 @@ LOCKED = ("sent", "posted")
 
 
 @app.put("/api/documents/{doc_id}")
-def save(doc_id: int, body: DocIn, u: dict = Depends(user)):
+def save(doc_id: int, body: DocIn, u: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if not doc:
         raise HTTPException(404, "Документ не найден")
@@ -208,7 +217,7 @@ def save(doc_id: int, body: DocIn, u: dict = Depends(user)):
 
 
 @app.post("/api/documents/{doc_id}/reprocess")
-def reprocess(doc_id: int, u: dict = Depends(user)):
+def reprocess(doc_id: int, u: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if doc["status"] in LOCKED:
         raise db.UserError("Документ уже в 1С")
@@ -220,7 +229,7 @@ def reprocess(doc_id: int, u: dict = Depends(user)):
 
 
 @app.post("/api/documents/{doc_id}/approve")
-def approve(doc_id: int, u: dict = Depends(user)):
+def approve(doc_id: int, u: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if doc["status"] in LOCKED:
         raise db.UserError("Документ уже в 1С")
@@ -236,7 +245,7 @@ def approve(doc_id: int, u: dict = Depends(user)):
 
 
 @app.post("/api/documents/{doc_id}/send1c")
-def send1c(doc_id: int, u: dict = Depends(user)):
+def send1c(doc_id: int, u: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if doc["status"] not in ("approved", "error"):
         raise db.UserError("Отправить можно одобренный документ")
@@ -247,7 +256,7 @@ def send1c(doc_id: int, u: dict = Depends(user)):
 
 
 @app.post("/api/documents/{doc_id}/sync")
-def sync(doc_id: int, u: dict = Depends(user)):
+def sync(doc_id: int, u: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if onec.sync_status(doc):
         db.update_document(doc_id, status="posted")
@@ -260,7 +269,7 @@ class RejectIn(BaseModel):
 
 
 @app.post("/api/documents/{doc_id}/reject")
-def reject(doc_id: int, body: RejectIn, u: dict = Depends(user)):
+def reject(doc_id: int, body: RejectIn, u: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if doc["status"] in LOCKED:
         raise db.UserError("Документ уже в 1С — пометьте его на удаление в 1С")
@@ -270,7 +279,7 @@ def reject(doc_id: int, body: RejectIn, u: dict = Depends(user)):
 
 
 @app.get("/api/documents/{doc_id}/clarify")
-def clarify_draft(doc_id: int, _: dict = Depends(user)):
+def clarify_draft(doc_id: int, _: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     return mail.draft_clarification(doc, validate.missing_fields(doc["kind"], doc["data"] or {}))
 
@@ -282,7 +291,7 @@ class MailIn(BaseModel):
 
 
 @app.post("/api/documents/{doc_id}/clarify")
-def clarify_send(doc_id: int, body: MailIn, u: dict = Depends(user)):
+def clarify_send(doc_id: int, body: MailIn, u: dict = Depends(acc_user)):
     mail.send_clarification(doc_id, [], body.model_dump(), who(u))
     db.update_document(doc_id, status="clarify")
     return _full(doc_id)
@@ -291,7 +300,7 @@ def clarify_send(doc_id: int, body: MailIn, u: dict = Depends(user)):
 # ---------- счета клиентам ----------
 
 @app.get("/api/documents/{doc_id}/invoice.pdf")
-def invoice(doc_id: int, _: dict = Depends(user)):
+def invoice(doc_id: int, _: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if doc["kind"] != "invoice_out":
         raise db.UserError("PDF формируется только для счетов клиентам")
@@ -303,7 +312,7 @@ def invoice(doc_id: int, _: dict = Depends(user)):
 
 
 @app.post("/api/documents/{doc_id}/email-invoice")
-def email_invoice(doc_id: int, body: MailIn, u: dict = Depends(user)):
+def email_invoice(doc_id: int, body: MailIn, u: dict = Depends(acc_user)):
     doc = db.get_document(doc_id)
     if doc["kind"] != "invoice_out":
         raise db.UserError("Отправить можно только счёт клиенту")
@@ -315,7 +324,7 @@ def email_invoice(doc_id: int, body: MailIn, u: dict = Depends(user)):
 
 
 @app.get("/api/parties")
-def parties(q: str = "", _: dict = Depends(user)):
+def parties(q: str = "", _: dict = Depends(acc_user)):
     """Ранее встречавшиеся контрагенты — для автозаполнения."""
     found: dict[str, dict] = {}
     our = db.get_setting("company").get("bin")
@@ -334,7 +343,7 @@ def parties(q: str = "", _: dict = Depends(user)):
 # ---------- выгрузка в Excel (если прямого подключения к 1С нет) ----------
 
 @app.get("/api/export.xlsx")
-def export(status: str = "approved,sent,posted", _: dict = Depends(user)):
+def export(status: str = "approved,sent,posted", _: dict = Depends(acc_user)):
     from openpyxl import Workbook
     from openpyxl.styles import Font
 
@@ -449,14 +458,14 @@ def test(what: str, _: dict = Depends(admin)):
 
 
 @app.post("/api/mail/poll")
-def poll_now(_: dict = Depends(user)):
+def poll_now(_: dict = Depends(acc_user)):
     if not db.get_setting("mail").get("enabled"):
         raise db.UserError("Приём почты выключен (Настройки → Почта)")
     return {"messages": mail.poll()}
 
 
 @app.get("/api/events")
-def events(_: dict = Depends(user)):
+def events(_: dict = Depends(acc_user)):
     return db.events(limit=300)
 
 
@@ -589,7 +598,7 @@ async def bridge_result(req_id: int, request: Request, _: None = Depends(local_o
 
 
 @app.get("/api/bridge/status")
-def bridge_status(_: dict = Depends(user)):
+def bridge_status(_: dict = Depends(acc_user)):
     return bridge.status()
 
 

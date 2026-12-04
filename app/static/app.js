@@ -27,7 +27,7 @@ function toast(msg, err = false) {
 const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
 const badge = (st) => `<span class="badge st-${st}">${esc(ME.statuses[st] || st)}</span>`;
 
-function modal(html) { $('#modal').innerHTML = html; $('#modalBg').classList.add('open'); }
+function modal(html) { $('#modal').className = 'modal'; $('#modal').innerHTML = html; $('#modalBg').classList.add('open'); }
 function closeModal() { $('#modalBg').classList.remove('open'); }
 $('#modalBg').onclick = (e) => { if (e.target.id === 'modalBg') closeModal(); };
 
@@ -35,10 +35,12 @@ $('#modalBg').onclick = (e) => { if (e.target.id === 'modalBg') closeModal(); };
 function go(view, arg) {
   VIEW = view;
   clearInterval(REFRESH);
-  $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === view));
+  const navKey = { doc: VIEW_BEFORE, 'ct-card': 'ct-list', 'ct-edit': 'ct-list' }[view] || view;
+  $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === navKey));
   const views = { queue: () => listView('review,approved', 'На проверку', true), all: () => listView('', 'Все документы', true),
     clarify: () => listView('clarify', 'Ждут уточнения'), errors: () => listView('error', 'Ошибки'),
     doc: () => docView(arg), invoice: newInvoice, manual: newManual, log: logView, settings: settingsView };
+  Object.entries(window.CT_VIEWS || {}).forEach(([k, fn]) => (views[k] = () => fn(arg)));
   (views[view] || views.queue)();
   window.scrollTo(0, 0);
 }
@@ -439,13 +441,13 @@ async function tabUsers() {
   const users = await api('/api/users');
   $('#tab').innerHTML = `<div class="card"><h2>Пользователи</h2>
     <table class="list"><thead><tr><th>Логин</th><th>Имя</th><th>Роль</th><th></th></tr></thead><tbody>
-    ${users.map((u) => `<tr><td>${esc(u.username)}</td><td>${esc(u.name)}</td><td>${u.role === 'admin' ? 'Администратор' : 'Бухгалтер'}</td>
+    ${users.map((u) => `<tr><td>${esc(u.username)}</td><td>${esc(u.name)}</td><td>${esc(ME.roles[u.role] || u.role)}</td>
       <td>${u.username !== ME.username ? `<button class="btn sm red" data-del="${esc(u.username)}">Удалить</button>` : ''}</td></tr>`).join('')}</tbody></table>
     <h3 style="margin-top:16px">Добавить / изменить пароль</h3>
     <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(180px,1fr))">
       <label class="f">Логин<input class="in" id="uName"></label><label class="f">Имя<input class="in" id="uFull"></label>
       <label class="f">Пароль<input class="in" id="uPass" type="password"></label>
-      <label class="f">Роль<select class="in" id="uRole"><option value="operator">Бухгалтер</option><option value="admin">Администратор</option></select></label></div>
+      <label class="f">Роль<select class="in" id="uRole">${Object.entries(ME.roles).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></label></div>
     <div class="actions"><button class="btn primary" id="uAdd">Сохранить</button></div></div>${passwordCard()}`;
   $$('[data-del]').forEach((b) => (b.onclick = guard(async () => { if (confirm('Удалить ' + b.dataset.del + '?')) { await api('/api/users/' + b.dataset.del, { method: 'DELETE' }); tabUsers(); } })));
   $('#uAdd').onclick = guard(async () => {
@@ -488,6 +490,10 @@ curl -H "Authorization: Bearer ТОКЕН" ${location.origin}/api/v1/documents/I
   $('#who').innerHTML = `${esc(ME.name || ME.username)} · <a href="#" id="logout" style="color:#9fb3d6">выйти</a>`;
   $('#logout').onclick = guard(async (e) => { e.preventDefault(); await api('/api/logout', { method: 'POST' }); location.href = '/login'; });
   if (ME.role !== 'admin') $('#navSettings').textContent = 'Мой пароль';
-  setInterval(refreshCounts, 15000);
-  go(ME.company_set ? 'queue' : 'settings');
+  $$('[data-roles]').forEach((el) => { if (!el.dataset.roles.split(',').includes(ME.role)) el.remove(); });
+  const accounting = ['admin', 'operator'].includes(ME.role), contracts = ['admin', 'sales', 'lawyer'].includes(ME.role);
+  if (accounting) setInterval(refreshCounts, 15000);
+  if (contracts) { ctCounts(); setInterval(ctCounts, 30000); }
+  if (!accounting) go('ct-list');
+  else go(ME.company_set ? 'queue' : 'settings');
 })();
