@@ -516,3 +516,66 @@ def test_catalogs_from_1c(fake1c):
     finally:
         db.replace_catalog("party", [])
         db.replace_catalog("item", [])
+
+
+# ---------- чат с ИИ и «Мои дела» ----------
+
+def test_chat_and_todo(monkeypatch):
+    login()
+    llm.set_mock({"doc_type": "request", "buyer": {"name": "ТОО «Чат-Клиент»", "bin": CLIENT_BIN},
+                  "lines": [{"name": "Консультация", "qty": 2, "unit": "усл", "price": 50000, "amount": 100000}],
+                  "seller": {}, "total": 100000, "vat_amount": 0, "vat_rate": None, "currency": "KZT",
+                  "number": "CHAT-1", "date": ""})
+    try:
+        r = client.post("/api/chat", json={"text": f"Выставь счёт ТОО Чат-Клиент, БИН {CLIENT_BIN}, 2 консультации по 50 000 тг"})
+        assert r.status_code == 200
+        doc_id = r.json()["doc_id"]
+        assert doc_id and "Без вашего одобрения" in r.json()["text"]
+        run_worker()
+    finally:
+        llm.set_mock(None)
+    doc = db.get_document(doc_id)
+    assert doc["source"] == "chat" and doc["kind"] == "invoice_out"
+    assert doc["data"]["seller"]["bin"] == OUR_BIN and doc["data"]["buyer"]["bin"] == CLIENT_BIN
+
+    # черновик из чата попадает в «Мои дела»
+    db.update_document(doc_id, status="review")
+    todo = client.get("/api/todo").json()
+    mine = [i for i in todo if i["doc_id"] == doc_id]
+    assert mine and mine[0]["action"] == "Проверить и одобрить" and "Чат-Клиент" in mine[0]["what"]
+    assert client.get("/api/counts").json()["todo"] >= 1
+
+    # создан в 1С, но не проведён → «Провести в 1С» и «Отправить счёт клиенту»
+    db.update_document(doc_id, status="sent", onec=[{"title": "Счёт на оплату", "number": "0000-77", "posted": False}])
+    acts = {i["action"]: i for i in client.get("/api/todo").json() if i["doc_id"] == doc_id}
+    assert "0000-77" in acts["Провести в 1С"]["done_by_ai"] and "Отправить счёт клиенту" in acts
+    db.log(doc_id, "Счёт отправлен клиенту", "test")
+    db.update_document(doc_id, status="posted")
+    assert not [i for i in client.get("/api/todo").json() if i["doc_id"] == doc_id]
+
+    # вопрос о делах — ответ из списка, без ИИ
+    db.update_document(doc_id, status="review")
+    r = client.post("/api/chat", json={"text": "Что у меня по делам?"}).json()
+    assert r["doc_id"] is None and "Проверить и одобрить" in r["text"]
+
+    # акт по фразе пока не создаём
+    before = len(db.list_documents())
+    r = client.post("/api/chat", json={"text": "Сделай акт для ТОО Чат-Клиент"}).json()
+    assert r["doc_id"] is None and "Документ вручную" in r["text"] and len(db.list_documents()) == before
+
+    # свободный вопрос — к ИИ, а если ИИ недоступен — подсказка
+    llm.set_chat_mock("ЭСФ выписывает бухгалтер в 1С.")
+    try:
+        assert client.post("/api/chat", json={"text": "Кто выписывает ЭСФ?"}).json()["text"].startswith("ЭСФ")
+    finally:
+        llm.set_chat_mock(None)
+
+    def down(*a, **k):
+        raise llm.AIError("нет связи")
+    monkeypatch.setattr(llm, "chat", down)
+    assert "Я умею" in client.post("/api/chat", json={"text": "Как подключить 1С?"}).json()["text"]
+
+    hist = client.get("/api/chat").json()
+    assert hist[0]["role"] == "user" and any(m["doc_id"] == doc_id for m in hist)
+    assert client.delete("/api/chat").json()["ok"] and client.get("/api/chat").json() == []
+    db.update_document(doc_id, status="rejected")

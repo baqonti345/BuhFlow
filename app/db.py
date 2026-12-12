@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS documents (
     id          INTEGER PRIMARY KEY,
     kind        TEXT NOT NULL DEFAULT 'unknown',
     status      TEXT NOT NULL DEFAULT 'new',
-    source      TEXT NOT NULL DEFAULT 'upload',   -- upload / email / api / manual
+    source      TEXT NOT NULL DEFAULT 'upload',   -- upload / email / api / manual / chat
     sender      TEXT DEFAULT '',                  -- e-mail отправителя
     subject     TEXT DEFAULT '',
     message_id  TEXT DEFAULT '',                  -- Message-ID входящего письма
@@ -60,6 +60,14 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat (               -- переписка с ИИ-помощником
+    id      INTEGER PRIMARY KEY,
+    ts      TEXT NOT NULL,
+    who     TEXT DEFAULT '',
+    role    TEXT NOT NULL,                        -- user / ai
+    text    TEXT NOT NULL,
+    doc_id  INTEGER
 );
 CREATE TABLE IF NOT EXISTS catalog (            -- справочники, загруженные из 1С
     kind  TEXT NOT NULL,                        -- party (контрагент) / item (номенклатура)
@@ -390,3 +398,29 @@ def catalog_party(bin_: str) -> dict | None:
 def catalog_count(kind: str) -> int:
     with connect() as con:
         return con.execute("SELECT COUNT(*) FROM catalog WHERE kind=?", (kind,)).fetchone()[0]
+
+
+# ---------- чат с ИИ-помощником ----------
+
+def chat_add(role: str, text: str, who: str = "", doc_id: int | None = None) -> int:
+    with connect() as con:
+        cur = con.execute("INSERT INTO chat(ts,who,role,text,doc_id) VALUES(?,?,?,?,?)",
+                          (now(), who, role, text[:8000], doc_id))
+        return cur.lastrowid
+
+
+def chat_history(limit: int = 60) -> list[dict]:
+    with connect() as con:
+        rows = con.execute("SELECT * FROM chat ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def chat_clear() -> None:
+    with connect() as con:
+        con.execute("DELETE FROM chat")
+
+
+def docs_with_event(action: str) -> set[int]:
+    with connect() as con:
+        return {r[0] for r in con.execute("SELECT DISTINCT doc_id FROM events WHERE action=? AND doc_id IS NOT NULL",
+                                          (action,))}

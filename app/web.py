@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import bridge, config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
+from . import assistant, bridge, config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
 from .schema import INCOMING, KINDS, STATUSES, WITH_DUE, WITH_TURNOVER, normalize
 
 SECRET_FIELDS = {("mail", "imap_password"), ("mail", "smtp_password"), ("onec", "password"), ("ai", "api_key")}
@@ -108,7 +108,9 @@ def documents(status: str = "", kind: str = "", q: str = "", _: dict = Depends(u
 
 @app.get("/api/counts")
 def counts(_: dict = Depends(user)):
-    return db.counts()
+    c = db.counts()
+    c["todo"] = sum(1 for i in assistant.todo_items() if i["group"] == "do")
+    return c
 
 
 def _save_upload(f: UploadFile, content: bytes) -> Path:
@@ -355,6 +357,31 @@ def catalogs_sync(u: dict = Depends(user)):
 
 
 # ---------- выгрузка в Excel (если прямого подключения к 1С нет) ----------
+
+class ChatIn(BaseModel):
+    text: str
+
+
+@app.get("/api/chat")
+def chat_history(_: dict = Depends(user)):
+    return db.chat_history()
+
+
+@app.post("/api/chat")
+def chat(body: ChatIn, u: dict = Depends(user)):
+    return assistant.answer(body.text, who(u))
+
+
+@app.delete("/api/chat")
+def chat_clear(_: dict = Depends(user)):
+    db.chat_clear()
+    return {"ok": True}
+
+
+@app.get("/api/todo")
+def todo(_: dict = Depends(user)):
+    return assistant.todo_items()
+
 
 @app.get("/api/export.xlsx")
 def export(status: str = "approved,sent,posted", _: dict = Depends(user)):

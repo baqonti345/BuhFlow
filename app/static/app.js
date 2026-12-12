@@ -38,7 +38,7 @@ function go(view, arg) {
   $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === view));
   const views = { queue: () => listView('review,approved', 'На проверку', true), all: () => listView('', 'Все документы', true),
     clarify: () => listView('clarify', 'Ждут уточнения'), errors: () => listView('error', 'Ошибки'),
-    doc: () => docView(arg), invoice: newInvoice, manual: newManual, log: logView, settings: settingsView };
+    doc: () => docView(arg), todo: todoView, chat: chatView, invoice: newInvoice, manual: newManual, log: logView, settings: settingsView };
   (views[view] || views.queue)();
   window.scrollTo(0, 0);
 }
@@ -47,7 +47,7 @@ $$('#nav button').forEach((b) => (b.onclick = () => go(b.dataset.v)));
 async function refreshCounts() {
   try {
     const c = await api('/api/counts');
-    for (const k of ['review', 'clarify', 'error']) $('#c-' + k).textContent = c[k] || '';
+    for (const k of ['review', 'clarify', 'error', 'todo']) $('#c-' + k).textContent = c[k] || '';
     return c;
   } catch (e) { return {}; }
 }
@@ -92,7 +92,7 @@ function row(d) {
       <div class="small muted">${esc(d.file_name || d.subject || '')}</div></td>
     <td>${esc(party?.name || '')}<div class="small muted">${esc(party?.bin || '')}</div></td>
     <td class="num">${data.total ? money(data.total) : ''}</td>
-    <td class="small">${{ upload: 'Загрузка', email: '✉ ' + esc(d.sender), api: 'API', manual: 'Вручную' }[d.source] || d.source}</td>
+    <td class="small">${{ upload: 'Загрузка', email: '✉ ' + esc(d.sender), api: 'API', manual: 'Вручную', chat: '💬 Чат' }[d.source] || d.source}</td>
     <td class="small muted">${esc(d.updated_at.slice(5, 16))}</td></tr>`;
 }
 
@@ -336,6 +336,63 @@ async function logView() {
     <div class="card hist">${ev.map((e) => `<div><span class="t">${esc(e.ts.slice(0, 16))}</span><span>${e.doc_id ? `<a href="#" data-id="${e.doc_id}">#${e.doc_id}</a> ` : ''}<b>${esc(e.action)}</b> <span class="muted">${esc(e.who)}</span>
       ${e.details ? '<br><span class="small muted" style="white-space:pre-wrap">' + esc(e.details.slice(0, 400)) + '</span>' : ''}</span></div>`).join('') || 'Пусто'}</div>`;
   $$('#main a[data-id]').forEach((a) => (a.onclick = (e) => { e.preventDefault(); go('doc', +a.dataset.id); }));
+}
+
+// ---------- мои дела ----------
+async function todoView() {
+  const main = $('#main');
+  main.innerHTML = `<div class="top"><h1>Мои дела</h1><div class="grow"></div>
+    <span class="muted small">То, что сделал ИИ и что должен проверить или провести человек</span></div><div id="todo"></div>`;
+  async function load() {
+    const items = await api('/api/todo');
+    refreshCounts();
+    const block = (title, list) => list.length ? `<div class="card todo"><h2>${title} <span class="muted">${list.length}</span></h2>
+      ${list.map((i) => `<div class="todo-row" data-id="${i.doc_id}">
+        <div><b>${esc(i.action)}</b> <span class="muted">· №${i.doc_id}</span>
+          <div>${esc(i.what)}</div><div class="small muted">${esc(i.done_by_ai)}</div></div>
+        <div class="small muted">${esc((i.updated_at || '').slice(5, 16))}</div></div>`).join('')}</div>` : '';
+    const doNow = items.filter((i) => i.group === 'do'), wait = items.filter((i) => i.group === 'wait');
+    $('#todo').innerHTML = (block('Сделать', doNow) + block('Ждём других', wait)) || '<div class="empty">Дел нет: всё проверено и проведено 🎉</div>';
+    $$('#todo .todo-row').forEach((r) => (r.onclick = () => go('doc', +r.dataset.id)));
+  }
+  await guard(load)();
+  REFRESH = setInterval(() => { if (VIEW === 'todo' && document.visibilityState === 'visible') guard(load)(); }, 10000);
+}
+
+// ---------- чат с ИИ ----------
+async function chatView() {
+  const main = $('#main');
+  main.innerHTML = `<div class="top"><h1>Чат с ИИ</h1><div class="grow"></div><button class="btn" id="chatClear">Очистить</button></div>
+    <div class="card chat"><div id="chatLog" class="chat-log"></div>
+      <div class="chips" id="chatHints">
+        <button class="chip" data-t="Что у меня по делам?">Что у меня по делам?</button>
+        <button class="chip" data-t="Выставь счёт ТОО ..., БИН ..., услуги ... тг">Выставить счёт клиенту</button>
+        <button class="chip" data-t="Что ты умеешь?">Что ты умеешь?</button></div>
+      <form id="chatForm" class="chat-form"><textarea class="in" id="chatIn" rows="2" placeholder="Например: выставь счёт ТОО Альфа, БИН 123456789012, консультация 50 000 тг"></textarea>
+        <button class="btn primary" id="chatSend">Отправить</button></form></div>`;
+  const log = $('#chatLog');
+  const msg = (m) => `<div class="msg ${m.role === 'user' ? 'me' : 'ai'}"><div class="bubble">${esc(m.text).replace(/\n/g, '<br>')}
+    ${m.doc_id ? `<div><a href="#" data-id="${m.doc_id}">Открыть документ №${m.doc_id}</a></div>` : ''}</div></div>`;
+  const render = (list) => {
+    log.innerHTML = list.length ? list.map(msg).join('') : '<div class="empty">Напишите, что сделать. Например, выставить счёт клиенту или показать дела.</div>';
+    $$('a[data-id]', log).forEach((a) => (a.onclick = (e) => { e.preventDefault(); go('doc', +a.dataset.id); }));
+    log.scrollTop = log.scrollHeight;
+  };
+  let hist = await api('/api/chat').catch(() => []);
+  render(hist);
+  const send = guard(async (text) => {
+    text = (text || '').trim(); if (!text) return;
+    hist = [...hist, { role: 'user', text }, { role: 'ai', text: '…' }]; render(hist);
+    $('#chatIn').value = ''; $('#chatSend').disabled = true;
+    try {
+      const r = await api('/api/chat', { method: 'POST', body: { text } });
+      hist[hist.length - 1] = { role: 'ai', text: r.text, doc_id: r.doc_id };
+    } catch (e) { hist = hist.slice(0, -1); throw e; } finally { $('#chatSend').disabled = false; render(hist); refreshCounts(); }
+  });
+  $('#chatForm').onsubmit = (e) => { e.preventDefault(); send($('#chatIn').value); };
+  $('#chatIn').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send($('#chatIn').value); } };
+  $$('#chatHints .chip').forEach((c) => (c.onclick = () => { const t = c.dataset.t; if (t.includes('...')) { $('#chatIn').value = t; $('#chatIn').focus(); } else send(t); }));
+  $('#chatClear').onclick = guard(async () => { await api('/api/chat', { method: 'DELETE' }); hist = []; render(hist); });
 }
 
 // ---------- настройки ----------
