@@ -465,3 +465,54 @@ def test_fix_swapped_sides():
     ours = schema.normalize({"doc_type": "invoice", "seller": {"bin": our["bin"], "iik": our.get("iik", "")},
                              "buyer": {"bin": "080140005553"}})
     assert pipeline.fix_sides(ours)["seller"]["bin"] == our["bin"]
+
+
+# ---------- справочники из 1С ----------
+
+def make_iik(bank3: str, account13: str) -> str:
+    """Собирает ИИК с правильными контрольными цифрами (IBAN, модуль 97)."""
+    bban = bank3 + "KZT" + account13 if len(bank3 + account13) == 13 else bank3 + account13
+    num = "".join(str(int(c, 36)) for c in bban + "KZ00")
+    return f"KZ{98 - int(num) % 97:02d}{bban}"
+
+
+def test_catalogs_from_1c(fake1c):
+    login()
+    other_iik = make_iik("125", "KZT5004100999")
+    assert kz.check_iik(other_iik) and other_iik != IIK
+    bank = fake1c.add("Catalog_Банки", Description="АО «Банк»", Code="HSBKKZKX")
+    sup = fake1c.add("Catalog_Контрагенты", Description="ТОО Поставщик Справочник", ИдентификационныйКодЛичности=SUPPLIER_BIN)
+    fake1c.add("Catalog_БанковскиеСчета", Description=IIK, НомерСчета=IIK, Owner_Key=sup, Банк_Key=bank)
+    for i in range(1100):  # больше одной страницы выборки
+        fake1c.add("Catalog_Контрагенты", Description=f"ТОО Клиент {i:04d}", ИдентификационныйКодЛичности="")
+    fake1c.add("Catalog_Номенклатура", Description="Аренда помещения", Услуга=True)
+    try:
+        r = onec.sync_catalogs()
+        assert r["ok"], r["message"]
+        assert r["parties"] >= 1101 and r["accounts"] >= 1 and r["items"] >= 1 and not r["cut"]
+        assert fake1c.posts == []  # в 1С ничего не записано
+
+        found = client.get("/api/parties", params={"q": "справочник"}).json()
+        assert found and found[0]["source"] == "1С" and found[0]["iik"] == IIK and found[0]["bik"] == "HSBKKZKX"
+        assert client.get("/api/items", params={"q": "аренда"}).json()[0]["name"] == "Аренда помещения"
+        assert client.get("/api/catalogs").json()["parties_now"] >= 1101
+
+        # дозаполнение пустых реквизитов поставщика по БИН
+        data = {"seller": {"bin": SUPPLIER_BIN}, "buyer": {}}
+        notes = pipeline.fill_from_catalog("invoice_in", data)
+        assert data["seller"]["iik"] == IIK and data["seller"]["bik"] == "HSBKKZKX" and notes
+
+        # проверки по справочнику
+        base = {"number": "77", "date": "2026-12-01", "total": 1000, "lines": [],
+                "buyer": {"name": "ТОО Наша", "bin": OUR_BIN}}
+        changed = {**base, "seller": {"name": "ТОО Поставщик", "bin": SUPPLIER_BIN, "iik": other_iik, "bik": "HSBKKZKX"}}
+        texts = [i["text"] for i in validate.check(0, "invoice_in", changed)]
+        assert any("нет среди его счетов в 1С" in t for t in texts)
+        same = {**base, "seller": {"name": "ТОО Поставщик", "bin": SUPPLIER_BIN, "iik": IIK, "bik": "HSBKKZKX"}}
+        assert not any("1С" in i["text"] for i in validate.check(0, "invoice_in", same))
+        new_bin = make_bin("05054007777")
+        stranger = {**base, "seller": {"name": "ТОО Новый", "bin": new_bin, "iik": IIK, "bik": "HSBKKZKX"}}
+        assert any("нет в справочнике 1С" in i["text"] for i in validate.check(0, "invoice_in", stranger))
+    finally:
+        db.replace_catalog("party", [])
+        db.replace_catalog("item", [])

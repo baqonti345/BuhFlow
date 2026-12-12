@@ -135,6 +135,8 @@ async function docView(id) {
 
   const kindSel = `<select class="in" id="kind" ${locked ? 'disabled' : ''}>${Object.entries(ME.kinds).map(([k, v]) => `<option value="${k}" ${k === d.kind ? 'selected' : ''}>${v}</option>`).join('')}</select>`;
   const isSf = (ME.with_turnover || []).includes(d.kind), isInv = (ME.with_due || []).includes(d.kind);
+  // сторона контрагента: поставщик во входящих, покупатель в исходящих — для подсказок из справочника 1С
+  const CP = d.kind === 'unknown' ? null : (ME.incoming || []).includes(d.kind) ? 'seller' : 'buyer';
 
   $('#main').innerHTML = `
   <div class="top"><button class="btn" id="back">← Назад</button><h1>Документ #${d.id}</h1>${badge(d.status)}<div class="grow"></div>
@@ -161,9 +163,9 @@ async function docView(id) {
       <div class="parties">
         ${['seller', 'buyer'].map((side) => `<div class="party card" style="margin:0">
           <h3>${side === 'seller' ? 'Продавец / поставщик' : 'Покупатель'}</h3>
-          <div class="grid">${PARTY_FIELDS.map(([k, l, w]) => fld(`${side}.${k}`, l, data?.[side]?.[k], k === 'name' && side === 'buyer' && d.kind === 'invoice_out' ? 'list="partyList"' : '', w || '')).join('')}</div>
+          <div class="grid">${PARTY_FIELDS.map(([k, l, w]) => fld(`${side}.${k}`, l, data?.[side]?.[k], k === 'name' && side === CP ? 'list="partyList" autocomplete="off"' : '', w || '')).join('')}</div>
         </div>`).join('')}
-      </div><datalist id="partyList"></datalist>
+      </div><datalist id="partyList"></datalist><datalist id="itemList"></datalist>
       <div class="card" style="margin-top:14px">
         <h3>Товары и услуги</h3>
         <table class="lines"><thead><tr><th style="width:44%">Наименование</th><th>Кол-во</th><th>Ед.</th><th>Цена</th><th>Сумма</th><th></th></tr></thead>
@@ -192,7 +194,7 @@ async function docView(id) {
   const tbody = $('#lines');
   const lineRow = (l = {}) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td><input data-l="name" value="${esc(l.name)}" ${locked ? 'disabled' : ''}></td>
+    tr.innerHTML = `<td><input data-l="name" list="itemList" autocomplete="off" value="${esc(l.name)}" ${locked ? 'disabled' : ''}></td>
       <td><input data-l="qty" value="${esc(l.qty ?? 1)}" ${locked ? 'disabled' : ''}></td>
       <td><input data-l="unit" value="${esc(l.unit || 'шт')}" ${locked ? 'disabled' : ''}></td>
       <td><input data-l="price" value="${esc(l.price ?? '')}" ${locked ? 'disabled' : ''}></td>
@@ -210,13 +212,30 @@ async function docView(id) {
   if (!lines.length && !locked) lineRow();
   if ($('#addLine')) $('#addLine').onclick = () => lineRow();
 
-  if (d.kind === 'invoice_out' && !locked) {
-    const parties = await api('/api/parties').catch(() => []);
-    $('#partyList').innerHTML = parties.map((p) => `<option value="${esc(p.name)}">${esc(p.bin)}</option>`).join('');
-    $('[data-f="buyer.name"]').onchange = (e) => {
-      const p = parties.find((x) => x.name === e.target.value);
-      if (p) Object.entries(p).forEach(([k, v]) => { const el = $(`[data-f="buyer.${k}"]`); if (el && v) el.value = v; });
+  // подсказки: контрагенты (справочник 1С + прошлые документы) и номенклатура 1С
+  const later = (fn) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), 250); }; };
+  if (CP && !locked) {
+    let parties = [];
+    const nameEl = $(`[data-f="${CP}.name"]`);
+    const loadParties = async (q = '') => {
+      parties = await api('/api/parties?q=' + encodeURIComponent(q)).catch(() => []);
+      $('#partyList').innerHTML = parties.map((p) => `<option value="${esc(p.name)}">${esc(p.bin)}${p.source === '1С' ? ' · из 1С' : ''}</option>`).join('');
     };
+    await loadParties();
+    nameEl.addEventListener('input', later(() => loadParties(nameEl.value)));
+    nameEl.onchange = (e) => {
+      const p = parties.find((x) => x.name === e.target.value);
+      if (p) Object.entries(p).forEach(([k, v]) => { const el = $(`[data-f="${CP}.${k}"]`); if (el && v) el.value = v; });
+    };
+  }
+  if (!locked) {
+    const loadItems = async (q = '') => {
+      const items = await api('/api/items?q=' + encodeURIComponent(q)).catch(() => []);
+      $('#itemList').innerHTML = items.map((i) => `<option value="${esc(i.name)}">${i.service === true ? 'услуга' : i.service === false ? 'товар' : ''}</option>`).join('');
+    };
+    loadItems();
+    const onItem = later((v) => loadItems(v));
+    tbody.addEventListener('input', (e) => { if (e.target.dataset.l === 'name') onItem(e.target.value); });
   }
 
   // кнопки
@@ -400,6 +419,10 @@ async function tabOneC() {
       <option value="${esc(S.onec.organization_key || '')}">${esc(S.onec.organization_name || (S.onec.organization_key ? 'выбрана' : '— нажмите «Проверить связь» —'))}</option></select></label>
     <input type="hidden" data-s="organization_name" id="orgName" value="${esc(S.onec.organization_name || '')}">
     ${saveBtn('onec', '<button class="btn" id="test">Проверить связь</button>')}</div>
+    <div class="card"><h2>Справочники из 1С</h2>
+      <p class="hint">BuhFlow загружает из 1С контрагентов с их банковскими счетами и номенклатуру. Это нужно для подсказок при вводе, для дозаполнения реквизитов по БИН и для проверки: если поставщик прислал счёт с ИИК, которого нет в 1С, документ получит предупреждение. В 1С при этом ничего не меняется. Загружайте заново, когда в 1С появились новые контрагенты.</p>
+      <div id="catInfo" class="hint"></div>
+      <div class="actions"><button class="btn primary" id="catSync">Загрузить из 1С</button></div><div id="catRes"></div></div>
     <div class="card"><h2>Сопоставление полей с 1С</h2>
       <p class="hint">Какие документы создавать в 1С и как заполнять реквизиты. Шаблон рассчитан на «1С:Бухгалтерию для Казахстана 3.0»; для доработанной конфигурации поправьте имена и нажмите «Проверить по метаданным» — система покажет, каких объектов и реквизитов нет. Реквизиты, которых нет в 1С, при отправке пропускаются.</p>
       <textarea class="in code" id="map">${esc(JSON.stringify(mapping, null, 2))}</textarea>
@@ -416,6 +439,17 @@ async function tabOneC() {
       $('#org').innerHTML = '<option value="">— выберите —</option>' + r.organizations.map((o) => `<option value="${o.key}" ${o.key === cur ? 'selected' : ''}>${esc(o.name)}</option>`).join('');
       $('#res').innerHTML += '<div class="hint">Выберите организацию и нажмите «Сохранить».</div>';
     }
+  });
+  const catInfo = async () => {
+    const c = await api('/api/catalogs').catch(() => ({}));
+    $('#catInfo').innerHTML = c.ts ? `Загружено ${esc(c.ts)}: контрагентов ${c.parties_now}, номенклатуры ${c.items_now}` : 'Ещё не загружались';
+  };
+  catInfo();
+  $('#catSync').onclick = guard(async () => {
+    $('#catRes').innerHTML = '<div class="hint">Загружаю… через обработку в 1С это может занять минуту</div>';
+    const r = await api('/api/catalogs/sync', { method: 'POST' });
+    $('#catRes').innerHTML = `<div class="result ${r.ok ? 'ok' : 'bad'}">${esc(r.message)}</div>`;
+    catInfo();
   });
   $('#saveMap').onclick = guard(async () => { await api('/api/mapping', { method: 'PUT', body: $('#map').value }); toast('Сопоставление сохранено'); });
   $('#checkMap').onclick = guard(async () => {

@@ -14,6 +14,9 @@ from . import bridge, db, kz
 from .schema import INCOMING
 
 EMPTY_REF = "00000000-0000-0000-0000-000000000000"
+PAGE = 500            # строк за один запрос OData при загрузке справочников
+ODATA_LIMIT = 20000   # предел строк одного справочника
+BRIDGE_LIMIT = 1000   # обработка в 1С отдаёт не больше 1000 строк за запрос
 
 
 class OneCError(Exception):
@@ -136,6 +139,26 @@ class Client:
     def list(self, entity: str, select: str = "Ref_Key,Description", top: int = 200) -> list[dict]:
         return self.get(entity, **{"$select": select, "$top": str(top),
                                    "$filter": "DeletionMark eq false"}).get("value", [])
+
+    def list_all(self, entity: str, fields: "list[str]") -> "tuple[list[dict], bool]":
+        """Все непомеченные на удаление элементы. Возвращает (строки, обрезано ли).
+
+        Запрашиваются только реквизиты, которые есть в 1С. Через обработку в 1С
+        постраничная выборка не поддерживается — берём первые BRIDGE_LIMIT.
+        """
+        props = self.props(entity)
+        select = ",".join(["Ref_Key"] + [f for f in fields if f in props and f != "Ref_Key"])
+        if self.url.startswith(BRIDGE_URL):
+            rows = self.list(entity, select, BRIDGE_LIMIT)
+            return rows, len(rows) >= BRIDGE_LIMIT
+        rows: list[dict] = []
+        while len(rows) < ODATA_LIMIT:
+            page = self.get(entity, **{"$select": select, "$top": str(PAGE), "$skip": str(len(rows)),
+                                       "$filter": "DeletionMark eq false"}).get("value", [])
+            rows += page
+            if len(page) < PAGE:
+                return rows, False
+        return rows, True
 
 
 # ---------- значения из сопоставления ----------
@@ -403,3 +426,81 @@ def test_connection() -> dict:
         return {"ok": False, "message": str(e)}
     except ET.ParseError:
         return {"ok": False, "message": "1С вернула не метаданные OData. Проверьте адрес публикации"}
+
+
+# ---------- загрузка справочников из 1С ----------
+
+def _bin_field(spec: dict) -> str:
+    for m in (spec or {}).get("match", []):
+        if m.get("value") == "$party.bin":
+            return m["field"]
+    return "ИдентификационныйКодЛичности"
+
+
+def sync_catalogs(client: Client | None = None) -> dict:
+    """Загружает из 1С контрагентов (с банковскими счетами) и номенклатуру.
+
+    В 1С ничего не меняется — только чтение. Справочники в BuhFlow заменяются целиком.
+    """
+    try:
+        client = client or Client()
+        lk = db.get_mapping().get("lookups", {})
+        cp = lk.get("counterparty") or {"entity": "Catalog_Контрагенты"}
+        if not client.has_entity(cp["entity"]):
+            return {"ok": False, "message": f"В 1С не опубликован справочник {cp['entity']}"}
+        bin_field = _bin_field(cp)
+        cut: list[str] = []
+
+        raw, more = client.list_all(cp["entity"], ["Description", "НаименованиеПолное", bin_field])
+        if more:
+            cut.append("контрагенты")
+
+        banks: dict[str, dict] = {}
+        bank_entity = (lk.get("bank") or {}).get("entity", "Catalog_Банки")
+        if client.has_entity(bank_entity):
+            rows, _ = client.list_all(bank_entity, ["Description", "Code", "БИК"])
+            banks = {b["Ref_Key"]: {"bik": b.get("БИК") or b.get("Code") or "", "bank": b.get("Description") or ""}
+                     for b in rows}
+
+        accounts: dict[str, list[dict]] = {}
+        acc_entity = (lk.get("account") or {}).get("entity", "Catalog_БанковскиеСчета")
+        n_acc = 0
+        if client.has_entity(acc_entity):
+            rows, more = client.list_all(acc_entity, ["НомерСчета", "Owner_Key", "Owner", "Банк_Key"])
+            if more:
+                cut.append("банковские счета")
+            for a in rows:
+                owner = a.get("Owner_Key") or a.get("Owner")
+                iik = str(a.get("НомерСчета") or "").replace(" ", "").upper()
+                if owner and iik:
+                    accounts.setdefault(owner, []).append({"iik": iik, **banks.get(a.get("Банк_Key") or "", {})})
+                    n_acc += 1
+
+        parties = []
+        for c in raw:
+            accs = accounts.get(c["Ref_Key"], [])
+            first = accs[0] if accs else {}
+            parties.append({"key": c["Ref_Key"], "name": c.get("Description") or "",
+                            "bin": kz.digits(c.get(bin_field)), "full_name": c.get("НаименованиеПолное") or "",
+                            "accounts": accs, "iik": first.get("iik", ""), "bik": first.get("bik", ""),
+                            "bank": first.get("bank", "")})
+
+        items = []
+        it_entity = (lk.get("item") or {}).get("entity", "Catalog_Номенклатура")
+        if client.has_entity(it_entity):
+            rows, more = client.list_all(it_entity, ["Description", "НаименованиеПолное", "Услуга"])
+            if more:
+                cut.append("номенклатура")
+            items = [{"key": i["Ref_Key"], "name": i.get("Description") or "",
+                      "service": i.get("Услуга")} for i in rows if i.get("Description")]
+
+        db.replace_catalog("party", parties)
+        db.replace_catalog("item", items)
+        info = {"ts": db.now(), "parties": len(parties), "accounts": n_acc, "items": len(items), "cut": cut}
+        db.set_setting("catalog_sync", info)
+        msg = f"Загружено из 1С: контрагентов {len(parties)}, их банковских счетов {n_acc}, номенклатуры {len(items)}"
+        if cut:
+            msg += f". Загружена только часть ({', '.join(cut)}): справочник слишком большой для одного запроса"
+        return {"ok": True, "message": msg, **info}
+    except OneCError as e:
+        return {"ok": False, "message": str(e)}

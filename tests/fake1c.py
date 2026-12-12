@@ -10,7 +10,8 @@ ENTITIES = {
     "Catalog_Организации": ["Ref_Key", "Description", "DeletionMark"],
     "Catalog_Контрагенты": ["Ref_Key", "Description", "DeletionMark", "НаименованиеПолное", "ИдентификационныйКодЛичности"],
     "Catalog_Номенклатура": ["Ref_Key", "Description", "DeletionMark", "НаименованиеПолное"],
-    "Catalog_БанковскиеСчета": ["Ref_Key", "Description", "DeletionMark", "НомерСчета"],
+    "Catalog_БанковскиеСчета": ["Ref_Key", "Description", "DeletionMark", "НомерСчета", "Owner_Key", "Банк_Key"],
+    "Catalog_Банки": ["Ref_Key", "Description", "DeletionMark", "Code"],
     "Catalog_ДоговорыКонтрагентов": ["Ref_Key", "Description", "DeletionMark", "Owner_Key"],
     "Document_ПлатежноеПоручениеИсходящее": ["Ref_Key", "Number", "Date", "Posted", "DeletionMark", "Организация_Key",
                                              "Контрагент_Key", "СуммаДокумента", "НазначениеПлатежа", "Комментарий",
@@ -74,4 +75,11 @@ class Fake1C:
         if fm:
             field, val = fm[1], (fm[2] if fm[2] is not None else fm[3])
             rows = [r for r in rows if str(r.get(field)) == val.replace("''", "'")]
-        return httpx.Response(200, json={"value": rows})
+        skip = int(request.url.params.get("$skip", 0))
+        top = int(request.url.params.get("$top", 0)) or len(rows)
+        return httpx.Response(200, json={"value": rows[skip:skip + top]})
+
+    def add(self, entity: str, **fields) -> str:
+        ref = str(uuid.uuid4())
+        self.store[entity][ref] = {**fields, "Ref_Key": ref, "DeletionMark": False}
+        return ref

@@ -94,12 +94,38 @@ def check(doc_id: int, kind: str, data: dict) -> list[dict]:
     if data.get("knp") and not kz.check_knp(data["knp"]):
         issues.append(_issue("warning", "knp", "КНП должен состоять из 3 цифр"))
 
+    # сверка с справочником контрагентов 1С (если он загружен)
+    issues += _check_catalog(kind, data)
+
     # дубли
     party = data["seller"]["bin"] if kind in INCOMING else data["buyer"]["bin"]
     dups = db.find_duplicates(doc_id, party, data.get("number", ""), data.get("date", ""), data.get("total", 0))
     if dups:
         issues.append(_issue("error", "number", "Похоже на дубль документа №" + ", №".join(map(str, dups))))
     return issues
+
+
+def _check_catalog(kind: str, data: dict) -> list[dict]:
+    side = "seller" if kind in INCOMING else "buyer" if kind in OUTGOING else None
+    if not side or not db.catalog_count("party"):
+        return []
+    p = data.get(side) or {}
+    bin_ = kz.digits(p.get("bin"))
+    if not bin_ or not kz.check_bin(bin_):
+        return []
+    who = "поставщика" if side == "seller" else "покупателя"
+    known = db.catalog_party(bin_)
+    if not known:
+        return [_issue("warning", f"{side}.bin",
+                       f"Контрагента с БИН {bin_} нет в справочнике 1С — при отправке он будет создан. "
+                       "Проверьте, что это новый контрагент")]
+    iik = str(p.get("iik") or "").replace(" ", "").upper()
+    accs = [a["iik"] for a in known.get("accounts", [])]
+    if iik and accs and iik not in accs:
+        text = (f"ИИК {who} {iik} нет среди его счетов в 1С ({', '.join(accs[:3])}). "
+                "Если реквизиты сменились, подтвердите это у контрагента по телефону")
+        return [_issue("warning", f"{side}.iik", text)]
+    return []
 
 
 def has_errors(issues: list[dict]) -> bool:

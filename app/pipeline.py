@@ -81,6 +81,29 @@ def recalc(data: dict) -> dict:
     return data
 
 
+def fill_from_catalog(kind: str, data: dict) -> list[str]:
+    """Дополняет пустые реквизиты контрагента из справочника 1С (по БИН). Заполненное не трогает."""
+    side = "seller" if kind in INCOMING else "buyer" if kind in OUTGOING else None
+    p = data.get(side) if side else None
+    if not p or not p.get("bin"):
+        return []
+    known = db.catalog_party(kz.digits(p["bin"]))
+    if not known:
+        return []
+    notes = []
+    labels = {"name": "наименование", "iik": "ИИК", "bik": "БИК", "bank": "банк"}
+    # счёт подставляем, только если он у контрагента в 1С один — иначе выбирает человек
+    single = len(known.get("accounts", [])) == 1
+    for k, label in labels.items():
+        if p.get(k) or not known.get(k) or (k in ("iik", "bik", "bank") and not single):
+            continue
+        if k in ("bik", "bank") and str(p.get("iik") or "").replace(" ", "").upper() != known["iik"]:
+            continue  # банк подставляем только к тому же счёту, что в 1С
+        p[k] = known[k]
+        notes.append(f"{label}: {known[k]}")
+    return notes
+
+
 def evaluate(doc_id: int, kind: str, data: dict) -> list[dict]:
     issues = validate.check(doc_id, kind, data)
     db.update_document(doc_id, kind=kind, data=data, issues=issues)
@@ -108,6 +131,8 @@ def process(doc: dict) -> None:
         kind = doc["kind"] if doc.get("kind") not in (None, "", "unknown") and prev.get("_kind_locked") else detect_kind(data)
         if kind in INCOMING + OUTGOING:
             data = fill_our_side(kind, data)
+            for note in fill_from_catalog(kind, data):
+                db.log(doc_id, "Дополнено из 1С", note)
         db.update_document(doc_id, ai_raw=raw[:20000], error="")
         issues = evaluate(doc_id, kind, data)
         missing = validate.missing_fields(kind, data)

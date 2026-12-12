@@ -61,6 +61,15 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS catalog (            -- справочники, загруженные из 1С
+    kind  TEXT NOT NULL,                        -- party (контрагент) / item (номенклатура)
+    key   TEXT NOT NULL,                        -- Ref_Key в 1С
+    name  TEXT NOT NULL DEFAULT '',
+    bin   TEXT DEFAULT '',
+    data  TEXT DEFAULT '{}',                    -- остальные реквизиты (JSON): счета, полное имя, услуга
+    PRIMARY KEY (kind, key)
+);
+CREATE INDEX IF NOT EXISTS idx_cat_bin ON catalog(kind, bin);
 """
 
 
@@ -341,3 +350,43 @@ def doc_by_sent(message_ids: list[str]) -> int | None:
         row = con.execute(f"SELECT doc_id FROM mail_sent WHERE message_id IN ({','.join('?' * len(ids))})",
                           ids).fetchone()
     return row["doc_id"] if row else None
+
+
+# ---------- справочники из 1С ----------
+
+def replace_catalog(kind: str, rows: list[dict]) -> None:
+    """Заменяет справочник целиком: rows — [{key, name, bin, ...остальные реквизиты}]."""
+    with connect() as con:
+        con.execute("DELETE FROM catalog WHERE kind=?", (kind,))
+        con.executemany(
+            "INSERT OR REPLACE INTO catalog(kind, key, name, bin, data) VALUES (?,?,?,?,?)",
+            [(kind, r["key"], r.get("name") or "", r.get("bin") or "",
+              json.dumps({k: v for k, v in r.items() if k not in ("key", "name", "bin")}, ensure_ascii=False))
+             for r in rows])
+
+
+def _cat_row(row) -> dict:
+    return {"key": row["key"], "name": row["name"], "bin": row["bin"], **json.loads(row["data"] or "{}")}
+
+
+def catalog_list(kind: str, q: str = "", limit: int = 50) -> list[dict]:
+    # фильтр в Python: lower() в SQLite не понимает кириллицу
+    with connect() as con:
+        rows = [_cat_row(r) for r in con.execute("SELECT * FROM catalog WHERE kind=? ORDER BY name", (kind,)).fetchall()]
+    if q:
+        ql = q.lower()
+        rows = [r for r in rows if ql in r["name"].lower() or q in r["bin"]]
+    return rows[:limit]
+
+
+def catalog_party(bin_: str) -> dict | None:
+    if not bin_:
+        return None
+    with connect() as con:
+        row = con.execute("SELECT * FROM catalog WHERE kind='party' AND bin=? LIMIT 1", (bin_,)).fetchone()
+    return _cat_row(row) if row else None
+
+
+def catalog_count(kind: str) -> int:
+    with connect() as con:
+        return con.execute("SELECT COUNT(*) FROM catalog WHERE kind=?", (kind,)).fetchone()[0]

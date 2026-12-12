@@ -316,19 +316,42 @@ def email_invoice(doc_id: int, body: MailIn, u: dict = Depends(user)):
 
 @app.get("/api/parties")
 def parties(q: str = "", _: dict = Depends(user)):
-    """Ранее встречавшиеся контрагенты — для автозаполнения."""
+    """Контрагенты для автозаполнения: сначала справочник 1С, затем встречавшиеся в документах."""
     found: dict[str, dict] = {}
+    for p in db.catalog_list("party", q, 30):
+        if p.get("bin"):
+            found[p["bin"]] = {"name": p["name"], "bin": p["bin"], "iik": p.get("iik", ""), "bik": p.get("bik", ""),
+                               "bank": p.get("bank", ""), "source": "1С"}
     our = db.get_setting("company").get("bin")
     for d in db.list_documents(limit=2000):
         for side in ("buyer", "seller"):
             p = (d.get("data") or {}).get(side) or {}
-            if p.get("bin") and p["bin"] != our:
+            if p.get("bin") and p["bin"] != our and (p["bin"] not in found or found[p["bin"]].get("source") != "1С"):
                 if not q or q.lower() in (p.get("name", "") + p["bin"]).lower():
                     cur = found.setdefault(p["bin"], {})
                     for k, v in p.items():  # собираем самые полные реквизиты
                         if v and not cur.get(k):
                             cur[k] = v
     return list(found.values())[:30]
+
+
+@app.get("/api/items")
+def items(q: str = "", _: dict = Depends(user)):
+    """Номенклатура из 1С для подсказок в строках документа."""
+    return [{"name": i["name"], "service": i.get("service")} for i in db.catalog_list("item", q, 30)]
+
+
+@app.get("/api/catalogs")
+def catalogs_status(_: dict = Depends(user)):
+    info = db.get_setting("catalog_sync") or {}
+    return {**info, "parties_now": db.catalog_count("party"), "items_now": db.catalog_count("item")}
+
+
+@app.post("/api/catalogs/sync")
+def catalogs_sync(u: dict = Depends(user)):
+    r = onec.sync_catalogs()
+    db.log(None, "Справочники из 1С", r["message"], who(u))
+    return r
 
 
 # ---------- выгрузка в Excel (если прямого подключения к 1С нет) ----------
