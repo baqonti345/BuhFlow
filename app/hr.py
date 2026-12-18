@@ -181,12 +181,7 @@ def fill(path, values: dict) -> tuple[bytes, list[str]]:
     return buf.getvalue(), missing
 
 
-def replace_text(data: bytes, pairs: list[tuple[str, str]]) -> tuple[bytes, dict]:
-    """Правка готового документа: «было → стало». Возвращает (docx, сколько раз заменено каждое)."""
-    pairs = [(a, b) for a, b in pairs if a]
-    if not pairs:
-        raise db.UserError("Укажите, что на что заменить")
-    doc = Document(io.BytesIO(data))
+def _replace_in_doc(doc, pairs: list[tuple[str, str]]) -> dict:
     counts = {a: 0 for a, _ in pairs}
 
     def finder(text):
@@ -202,6 +197,16 @@ def replace_text(data: bytes, pairs: list[tuple[str, str]]) -> tuple[bytes, dict
 
     for p in _paragraphs(doc):
         _apply(p, finder)
+    return counts
+
+
+def replace_text(data: bytes, pairs: list[tuple[str, str]]) -> tuple[bytes, dict]:
+    """Правка готового документа: «было → стало». Возвращает (docx, сколько раз заменено каждое)."""
+    pairs = [(a, b) for a, b in pairs if a]
+    if not pairs:
+        raise db.UserError("Укажите, что на что заменить")
+    doc = Document(io.BytesIO(data))
+    counts = _replace_in_doc(doc, pairs)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue(), counts
@@ -215,6 +220,133 @@ def parse_pairs(text: str) -> list[tuple[str, str]]:
         if m:
             pairs.append((m.group(1), m.group(2)))
     return pairs
+
+
+# ---------- правка документа по запросу (ИИ) ----------
+
+AI_TEXT_LIMIT = 15000
+ARROW_RE = re.compile(r"→|->|=>")
+
+
+def _open_docx(data: bytes):
+    try:
+        return Document(io.BytesIO(data))
+    except Exception:
+        raise db.UserError("Не получилось открыть файл как документ Word. Нужен .docx "
+                           "(старый .doc или PDF откройте в Word и сохраните как .docx)")
+
+
+def document_text(data: bytes) -> str:
+    """Текст документа по абзацам (с таблицами и колонтитулами), пустые строки убраны."""
+    doc = _open_docx(data)
+    lines = []
+    for p in _paragraphs(doc):
+        t = "".join(r.text for r in p.runs).strip()
+        if t:
+            lines.append(t)
+    return "\n".join(lines)
+
+
+def _insert_after(doc, after: str, text: str) -> bool:
+    """Вставляет новый абзац после первого абзаца, в котором есть фрагмент after. Оформление — как у него."""
+    import copy
+    for p in _paragraphs(doc):
+        if after and after in "".join(r.text for r in p.runs):
+            new = copy.deepcopy(p._p)
+            for child in list(new):
+                if child.tag.endswith("}r") or child.tag.endswith("}hyperlink"):
+                    new.remove(child)
+            p._p.addnext(new)
+            from docx.text.paragraph import Paragraph
+            para = Paragraph(new, p._parent)
+            run = para.add_run(text)
+            if p.runs and p.runs[0]._r.rPr is not None:
+                run._r.insert(0, copy.deepcopy(p.runs[0]._r.rPr))
+            return True
+    return False
+
+
+def apply_plan(data: bytes, changes: list[tuple[str, str]], inserts: list[tuple[str, str]]) -> tuple[bytes, list, list]:
+    """Применяет правки. Возвращает (docx, что сделано, что не нашлось)."""
+    doc = _open_docx(data)
+    done, missing = [], []
+    changes = [(a, b) for a, b in changes if a and a != b]
+    if changes:
+        counts = _replace_in_doc(doc, changes)
+        for a, b in changes:
+            if counts.get(a):
+                done.append({"find": a, "replace": b, "count": counts[a]})
+            else:
+                missing.append(a)
+    for after, text in inserts:
+        if not text:
+            continue
+        if _insert_after(doc, after, text):
+            done.append({"after": after, "insert": text, "count": 1})
+        else:
+            missing.append(after)
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue(), done, missing
+
+
+def _plan_items(plan: dict) -> tuple[list, list]:
+    changes, inserts = [], []
+    for c in plan.get("changes") or []:
+        if isinstance(c, dict) and str(c.get("find") or "").strip():
+            changes.append((str(c["find"]), str(c.get("replace") or "")))
+    for c in plan.get("insert") or []:
+        if isinstance(c, dict) and str(c.get("text") or "").strip():
+            inserts.append((str(c.get("after") or ""), str(c["text"])))
+    return changes, inserts
+
+
+def ai_edit(file_name: str, data: bytes, request: str, who: str = "") -> dict:
+    """Правка документа по запросу свободным текстом.
+
+    Строки со стрелкой («Иванов → Петров») меняются сразу, без ИИ. Остальное ИИ превращает в точечные
+    правки «найти → заменить» и «вставить абзац после …», а BuhFlow вносит их в сам файл, сохраняя оформление.
+    """
+    from . import llm
+    if not (file_name or "").lower().endswith(".docx"):
+        raise db.UserError("Нужен файл Word .docx (старый .doc или PDF откройте в Word и сохраните как .docx)")
+    request = (request or "").strip()
+    if not request:
+        raise db.UserError("Напишите справа, что поменять в документе")
+    text = document_text(data)
+    if not text:
+        raise db.UserError("В документе не нашлось текста")
+
+    lines = [l for l in request.splitlines() if l.strip()]
+    arrow = [l for l in lines if ARROW_RE.search(l)]
+    free = "\n".join(l for l in lines if not ARROW_RE.search(l)).strip()
+    changes = parse_pairs("\n".join(arrow))
+    inserts: list = []
+    note = ""
+    if free:
+        try:
+            plan = llm.hr_edit_plan(text[:AI_TEXT_LIMIT], free)
+        except llm.AIError as e:
+            if not changes:
+                raise db.UserError(f"{e}. Пока ИИ недоступен, можно писать замены по строкам со стрелкой: "
+                                   "«Иванов Иван Иванович → Петров Пётр Петрович»")
+            plan, note = {}, f"ИИ недоступен ({e}), сделал только замены со стрелкой."
+        c2, inserts = _plan_items(plan)
+        changes += c2
+        note = note or str(plan.get("note") or "").strip()
+        if len(text) > AI_TEXT_LIMIT:
+            note = (note + " " if note else "") + "Документ длинный: ИИ прочитал только начало, проверьте конец документа."
+    if not changes and not inserts:
+        raise db.UserError(note or "Не понял, что поменять. Напишите конкретнее, например: "
+                                   "«поменяй сотрудника на Петрова Петра Петровича, оклад 450 000»")
+    out, done, missing = apply_plan(data, changes, inserts)
+    ts = datetime.now().strftime("%Y%m%d%H%M%S%f")
+    path = hr_dir() / f"edit_{ts}.docx"
+    path.write_bytes(out)
+    name = Path(file_name).stem + " (изменён).docx"
+    db.log(None, "ИИ-правка документа", f"{file_name}: правок {len(done)}, не нашлось {len(missing)}", who)
+    return {"file": path.name, "name": name, "done": done, "missing": missing, "note": note,
+            "text": document_text(out)}
 
 
 # ---------- сотрудники ----------

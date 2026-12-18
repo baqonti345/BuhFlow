@@ -1,6 +1,7 @@
 """Веб-интерфейс и API ИИ-бухгалтера."""
 import asyncio
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -498,10 +499,13 @@ def hr_generate(body: GenerateIn, u: dict = Depends(user)):
 
 
 @app.get("/api/hr/download")
-def hr_download(path: str, _: dict = Depends(user)):
+def hr_download(path: str, name: str = "", _: dict = Depends(user)):
     p = hr.hr_dir() / Path(path).name  # только файлы из папки кадров
-    if not p.exists() or not p.name.startswith(("doc_", "pack_")):
+    if not p.exists() or not p.name.startswith(("doc_", "pack_", "edit_")):
         raise HTTPException(404, "Файл не найден")
+    if p.name.startswith("edit_"):
+        safe = re.sub(r'[\\/:*?"<>|]+', " ", Path(name).name).strip() or "Документ.docx"
+        return _download(str(p), safe if safe.lower().endswith(".docx") else safe + ".docx")
     for d in hr.journal(1000):
         if Path(d["file_path"]).name == p.name:
             return _download(*hr.doc_file(d["id"]))
@@ -522,6 +526,42 @@ def hr_doc_file(doc_id: int, _: dict = Depends(user)):
 def hr_doc_esutd(doc_id: int, u: dict = Depends(user)):
     hr.mark_esutd(doc_id, who(u))
     return {"ok": True}
+
+
+@app.post("/api/hr/doc-text")
+async def hr_doc_text(file: UploadFile = File(...), _: dict = Depends(user)):
+    """Текст загруженного документа, чтобы показать его рядом с полем запроса."""
+    if not (file.filename or "").lower().endswith(".docx"):
+        raise db.UserError("Нужен файл Word .docx")
+    return {"text": hr.document_text(await file.read())}
+
+
+@app.post("/api/hr/ai-edit")
+async def hr_ai_edit(file: UploadFile = File(...), request: str = Form(...), u: dict = Depends(user)):
+    """Документ + запрос свободным текстом → исправленный .docx."""
+    res = hr.ai_edit(file.filename or "документ.docx", await file.read(), request, who(u))
+    from urllib.parse import quote
+    res["download"] = f"/api/hr/download?path={res['file']}&name={quote(res['name'])}"
+    return res
+
+
+class EditTemplateIn(BaseModel):
+    file: str
+    name: str
+    kind: str = "other"
+
+
+@app.post("/api/hr/edits/template")
+def hr_edit_to_template(body: EditTemplateIn, u: dict = Depends(user)):
+    """Сохранить результат ИИ-правки как шаблон."""
+    p = hr.hr_dir() / Path(body.file).name
+    if not p.exists() or not p.name.startswith("edit_"):
+        raise HTTPException(404, "Файл не найден")
+    if not body.name.strip():
+        raise db.UserError("Напишите название шаблона")
+    tpl_id = hr.save_template(body.name, body.kind, body.name.strip() + ".docx", p.read_bytes())
+    db.log(None, "Шаблон из документа", body.name, who(u))
+    return hr.template(tpl_id)
 
 
 @app.post("/api/hr/replace")

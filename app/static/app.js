@@ -397,21 +397,94 @@ async function chatView() {
 }
 
 // ---------- кадры ----------
-let HR_TAB = 'make', HR_META = null;
+let HR_TAB = 'ai', HR_META = null, HR_AI = null;
 const hrKey = (s) => String(s || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/[\s_\-]+/g, '_');
 async function hrView(tab) {
   if (tab) HR_TAB = tab;
   HR_META = HR_META || await api('/api/hr/kinds');
-  const tabs = { make: 'Выпустить документы', staff: 'Сотрудники', tpl: 'Шаблоны', edit: 'Правка документа', journal: 'Журнал' };
+  const tabs = { ai: 'Документ по запросу', make: 'Выпустить по шаблону', staff: 'Сотрудники', tpl: 'Шаблоны', edit: 'Замены по списку', journal: 'Журнал' };
   $('#main').innerHTML = `<div class="top"><h1>Кадры</h1><div class="grow"></div>
       <span class="muted small">Трудовые договоры и приказы по вашим шаблонам Word</span></div>
     <div class="tabs">${Object.entries(tabs).map(([k, v]) => `<button data-t="${k}" class="${k === HR_TAB ? 'active' : ''}">${v}</button>`).join('')}</div>
     <div id="tab"></div>`;
   $$('.tabs button').forEach((b) => (b.onclick = () => hrView(b.dataset.t)));
-  await guard(({ make: hrMake, staff: hrStaff, tpl: hrTpl, edit: hrEdit, journal: hrJournal })[HR_TAB])();
+  await guard(({ ai: hrAi, make: hrMake, staff: hrStaff, tpl: hrTpl, edit: hrEdit, journal: hrJournal })[HR_TAB])();
 }
 
 function hrDownload(url) { const a = document.createElement('a'); a.href = url; a.download = ''; document.body.appendChild(a); a.click(); a.remove(); }
+
+const HR_AI_EXAMPLES = [
+  'Поменяй сотрудника на Петрова Петра Петровича, ИИН 900101300123, должность ведущий бухгалтер',
+  'Оклад 450 000 тенге, дата начала работы 05.01.2027',
+  'Добавь пункт: испытательный срок 3 месяца',
+  'Замени данные человека на поля {ФИО}, {ИИН}, {Должность}, чтобы получился шаблон',
+];
+
+async function hrAi() {
+  const kinds = HR_META.kinds;
+  $('#tab').innerHTML = `<div class="grid2" style="align-items:start">
+    <div class="card"><h2>1. Документ</h2>
+      <p class="small">Договор, приказ или любой шаблон в Word (.docx). Оформление сохранится.</p>
+      <input type="file" id="aiFile" accept=".docx">
+      <pre id="aiText" class="small" style="white-space:pre-wrap;max-height:420px;overflow:auto;margin-top:10px;background:#fafafa;padding:10px;border-radius:8px;display:none"></pre>
+    </div>
+    <div class="card"><h2>2. Что поменять</h2>
+      <p class="small">Напишите обычными словами. Можно по строкам и со стрелкой: «Иванов И.И. → Петров П.П.».</p>
+      <textarea class="in" id="aiReq" rows="8" placeholder="Например: поменяй сотрудника на Петрова Петра Петровича, оклад 450 000, дата приёма 05.01.2027"></textarea>
+      <div class="row" style="gap:6px;flex-wrap:wrap;margin-top:6px">${HR_AI_EXAMPLES.map((t, i) => `<button class="chip" data-ex="${i}">${esc(t.length > 42 ? t.slice(0, 40) + '…' : t)}</button>`).join('')}</div>
+      <div class="row" style="gap:8px;margin-top:10px"><button class="btn primary" id="aiGo">Сделать документ</button><span class="muted small" id="aiWait"></span></div>
+      <div id="aiRes"></div>
+    </div></div>`;
+  $$('button[data-ex]').forEach((b) => (b.onclick = () => { const t = $('#aiReq'); t.value = (t.value ? t.value + '\n' : '') + HR_AI_EXAMPLES[+b.dataset.ex]; t.focus(); }));
+  $('#aiFile').onchange = guard(async () => {
+    const f = $('#aiFile').files[0]; if (!f) return;
+    const fd = new FormData(); fd.append('file', f);
+    const r = await fetch('/api/hr/doc-text', { method: 'POST', body: fd });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || 'Ошибка ' + r.status);
+    $('#aiText').style.display = ''; $('#aiText').textContent = d.text || '(в документе нет текста)';
+  });
+  $('#aiGo').onclick = guard(async () => {
+    const f = $('#aiFile').files[0];
+    if (!f) throw new Error('Выберите документ Word слева');
+    if (!$('#aiReq').value.trim()) throw new Error('Напишите, что поменять');
+    const fd = new FormData(); fd.append('file', f); fd.append('request', $('#aiReq').value);
+    $('#aiGo').disabled = true; $('#aiWait').textContent = 'ИИ вносит правки, это может занять до минуты…';
+    try {
+      const r = await fetch('/api/hr/ai-edit', { method: 'POST', body: fd });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.detail || 'Ошибка ' + r.status);
+      HR_AI = d;
+    } finally { $('#aiGo').disabled = false; $('#aiWait').textContent = ''; }
+    const d = HR_AI;
+    const line = (x) => x.insert !== undefined ? `<li>Добавлен абзац: «${esc(x.insert)}»</li>`
+      : `<li>«${esc(x.find)}» → ${x.replace ? '«' + esc(x.replace) + '»' : '<i>удалено</i>'}${x.count > 1 ? ` (${x.count} раза)` : ''}</li>`;
+    $('#aiRes').innerHTML = `<div style="margin-top:14px"><h3>Готово: ${esc(d.name)}</h3>
+      <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn primary" id="aiDl">Скачать Word</button>
+        <button class="btn" id="aiAgain">Поправить ещё</button></div>
+      <p class="small" style="margin-top:10px">Что изменено:</p><ul class="small">${d.done.map(line).join('') || '<li>ничего</li>'}</ul>
+      ${d.missing.length ? `<p class="warn small">Не нашёл в тексте: ${d.missing.map((m) => '«' + esc(m) + '»').join(', ')}. Эти правки не внесены.</p>` : ''}
+      ${d.note ? `<p class="warn small">${esc(d.note)}</p>` : ''}
+      <p class="small muted">Проверьте документ перед подписью: ИИ может ошибиться в падежах и суммах прописью.</p>
+      <details><summary>Сохранить результат как шаблон</summary>
+        <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px"><input class="in" id="aiTplName" placeholder="Название шаблона" style="max-width:240px">
+          <select class="in" id="aiTplKind" style="max-width:220px">${Object.entries(kinds).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select>
+          <button class="btn" id="aiTpl">Сохранить</button></div></details></div>`;
+    $('#aiText').style.display = ''; $('#aiText').textContent = d.text;
+    $('#aiDl').onclick = () => hrDownload(d.download);
+    $('#aiAgain').onclick = guard(async () => {
+      // следующий запрос — уже к исправленному документу
+      const blob = await (await fetch(d.download)).blob();
+      const dt = new DataTransfer(); dt.items.add(new File([blob], d.name, { type: blob.type }));
+      $('#aiFile').files = dt.files; $('#aiReq').value = ''; $('#aiReq').focus();
+      toast('Исправленный документ загружен, напишите следующую правку');
+    });
+    $('#aiTpl').onclick = guard(async () => {
+      const t = await api('/api/hr/edits/template', { method: 'POST', body: { file: d.file, name: $('#aiTplName').value, kind: $('#aiTplKind').value } });
+      toast(`Шаблон «${t.name}» сохранён, полей: ${t.fields.length}`); hrView('tpl');
+    });
+  });
+}
 
 async function hrMake() {
   const [tpls, staff] = await Promise.all([api('/api/hr/templates'), api('/api/hr/employees')]);

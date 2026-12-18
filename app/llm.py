@@ -219,13 +219,10 @@ def set_chat_mock(text: str | None) -> None:
     _chat_mock = text
 
 
-def chat(messages: list[dict], context: str) -> str:
-    """Обычный текстовый ответ помощника. messages: [{"role": "user"|"assistant", "content": ...}]."""
-    if _chat_mock is not None:
-        return _chat_mock
+def _complete(system: str, messages: list[dict], temperature: float = 0.3) -> str:
+    """Один текстовый ответ модели (Ollama или OpenAI-совместимый сервис)."""
     cfg = _cfg()
-    system = CHAT_SYSTEM + "\n\nСводка на сейчас:\n" + context
-    msgs = [{"role": "system", "content": system}] + messages[-12:]
+    msgs = [{"role": "system", "content": system}] + messages
     timeout = float(cfg.get("timeout") or 300)
     try:
         if cfg["provider"] == "openai":
@@ -234,15 +231,64 @@ def chat(messages: list[dict], context: str) -> str:
                 url += "/v1"
             r = httpx.post(url + "/chat/completions", timeout=timeout,
                            headers={"Authorization": f"Bearer {cfg.get('api_key') or 'none'}"},
-                           json={"model": cfg["model"], "temperature": 0.3, "messages": msgs})
+                           json={"model": cfg["model"], "temperature": temperature, "messages": msgs})
             if r.status_code != 200:
                 raise AIError(f"ИИ-сервис ответил ошибкой {r.status_code}: {r.text[:300]}")
             return r.json()["choices"][0]["message"]["content"].strip()
         r = httpx.post(cfg["url"].rstrip("/") + "/api/chat", timeout=timeout,
                        json={"model": cfg["model"], "stream": False, "messages": msgs,
-                             "options": {"temperature": 0.3, "num_ctx": 8192}})
+                             "options": {"temperature": temperature, "num_ctx": 16384}})
     except httpx.HTTPError as e:
         raise AIError(f"ИИ недоступен: {e}")
     if r.status_code != 200:
         raise AIError(f"Ollama ответила ошибкой {r.status_code}: {r.text[:300]}")
     return r.json()["message"]["content"].strip()
+
+
+def chat(messages: list[dict], context: str) -> str:
+    """Обычный текстовый ответ помощника. messages: [{"role": "user"|"assistant", "content": ...}]."""
+    if _chat_mock is not None:
+        return _chat_mock
+    return _complete(CHAT_SYSTEM + "\n\nСводка на сейчас:\n" + context, messages[-12:])
+
+
+HR_EDIT_SYSTEM = """Ты помогаешь кадровику править документ Word (трудовой договор, приказ, доп. соглашение).
+Тебе дают текст документа по абзацам и просьбу, что поменять. Ты не переписываешь документ целиком,
+а возвращаешь точечные правки. Верни ТОЛЬКО JSON:
+{"changes": [{"find": "точный фрагмент из текста", "replace": "новый текст"}],
+ "insert": [{"after": "точный фрагмент абзаца, после которого вставить", "text": "текст нового абзаца"}],
+ "note": "что сделать не получилось или что стоит проверить человеку, иначе пустая строка"}
+
+Правила:
+- "find" и "after" копируй из текста документа символ в символ (регистр, пробелы, кавычки). Бери фрагмент
+  достаточно длинный, чтобы он не путался с другим местом, но не весь абзац, если меняется одно слово.
+- Меняешь человека — замени ФИО во ВСЕХ формах, которые есть в тексте: именительный, родительный, дательный
+  падеж, «Фамилия И.О.», инициалы. Каждую форму — отдельной правкой.
+- Меняешь оклад цифрами — поменяй и сумму прописью, если она есть. Даты пиши в том же формате, что в документе.
+- Удалить текст — "replace": "". Новый пункт или абзац — через "insert".
+- Не трогай то, о чём не просили. Ничего не выдумывай: если для правки не хватает данных, не делай её
+  и напиши об этом в "note".
+- Если просят заменить данные на поля шаблона, ставь поля в фигурных скобках: {ФИО}, {ИИН}, {Должность}."""
+
+_hr_edit_mock = None
+
+
+def set_hr_edit_mock(value) -> None:
+    """Для тестов: dict — готовый ответ, Exception — ошибка ИИ, None — настоящий вызов."""
+    global _hr_edit_mock
+    _hr_edit_mock = value
+
+
+def hr_edit_plan(doc_text: str, request: str) -> dict:
+    """Просит ИИ составить правки документа. Возвращает {"changes": [...], "insert": [...], "note": ""}."""
+    if isinstance(_hr_edit_mock, Exception):
+        raise _hr_edit_mock
+    if _hr_edit_mock is not None:
+        return json.loads(json.dumps(_hr_edit_mock))
+    prompt = ("Текст документа (каждый абзац с новой строки):\n" + doc_text +
+              "\n\nЧто нужно поменять:\n" + request.strip() + "\n\nВерни только JSON.")
+    raw = _complete(HR_EDIT_SYSTEM, [{"role": "user", "content": prompt}], temperature=0.1)
+    data = _parse_json(raw)
+    if not isinstance(data, dict):
+        raise AIError("ИИ вернул ответ не в том виде")
+    return data

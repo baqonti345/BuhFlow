@@ -697,3 +697,80 @@ def test_hr_documents():
     assert hr.detect_kind("сделай перевод контрагенту") is None
     assert len(client.get("/api/hr/journal").json()) == 6
     assert any(h["kind"] == "contract" for h in client.get("/api/hr/templates").json())
+
+
+def test_hr_ai_edit():
+    import io as _io
+    from docx import Document as _D
+    from app import llm
+    login()
+    doc = _D()
+    doc.add_paragraph("ТРУДОВОЙ ДОГОВОР № 15")
+    p = doc.add_paragraph("Работник ")
+    p.add_run("Иванов Иван").bold = True        # ФИО разбито Word на куски с разным оформлением
+    p.add_run(" Иванович, ИИН 900101300123, принимается на должность бухгалтера.")
+    doc.add_paragraph("2. Оклад 350 000 (триста пятьдесят тысяч) тенге.")
+    doc.add_table(rows=1, cols=1).rows[0].cells[0].text = "Подпись: Иванов И.И."
+    b = _io.BytesIO()
+    doc.save(b)
+    data = b.getvalue()
+
+    # текст для показа рядом с запросом
+    r = client.post("/api/hr/doc-text", files={"file": ("Договор.docx", data)})
+    assert r.status_code == 200 and "Иванов Иван Иванович" in r.json()["text"]
+    assert client.post("/api/hr/doc-text", files={"file": ("Договор.pdf", b"%PDF")}).status_code == 400
+
+    # запрос свободным текстом: ИИ отдаёт правки, BuhFlow вносит их в файл
+    llm.set_hr_edit_mock({
+        "changes": [{"find": "Иванов Иван Иванович", "replace": "Петров Пётр Петрович"},
+                    {"find": "Иванов И.И.", "replace": "Петров П.П."},
+                    {"find": "350 000 (триста пятьдесят тысяч)", "replace": "450 000 (четыреста пятьдесят тысяч)"},
+                    {"find": "Сидоров", "replace": "Кто-то"},          # такого нет в тексте
+                    {"find": "бухгалтера", "replace": "бухгалтера"}],  # без изменений — пропускается
+        "insert": [{"after": "2. Оклад", "text": "3. Испытательный срок — 3 месяца."}],
+        "note": "Проверьте дату начала работы."})
+    try:
+        r = client.post("/api/hr/ai-edit", data={"request": "Поменяй работника на Петрова Петра Петровича, оклад 450 000, "
+                                                            "добавь испытательный срок 3 месяца\n900101300123 → 950505300777"},
+                        files={"file": ("Договор Иванов.docx", data)})
+        assert r.status_code == 200, r.text
+        res = r.json()
+        assert res["name"] == "Договор Иванов (изменён).docx"
+        assert res["missing"] == ["Сидоров"] and res["note"] == "Проверьте дату начала работы."
+        assert len(res["done"]) == 5  # 3 замены от ИИ + 1 со стрелкой + вставка
+        f = client.get(res["download"])
+        assert f.status_code == 200 and "attachment" in f.headers["content-disposition"]
+        out = _D(_io.BytesIO(f.content))
+        text = _docx_text(f.content)
+        assert "Петров Пётр Петрович" in text and "Иванов" not in text
+        assert "950505300777" in text and "450 000 (четыреста пятьдесят тысяч)" in text
+        paras = [x.text for x in out.paragraphs]
+        assert paras[paras.index("2. Оклад 450 000 (четыреста пятьдесят тысяч) тенге.") + 1] == "3. Испытательный срок — 3 месяца."
+        assert out.paragraphs[1].runs[1].bold  # оформление сохранилось
+        assert res["text"] == "\n".join(t for t in text.split("\n") if t.strip())
+
+        # результат — в шаблоны
+        llm.set_hr_edit_mock({"changes": [{"find": "Петров Пётр Петрович", "replace": "{ФИО}"}], "insert": [], "note": ""})
+        r = client.post("/api/hr/ai-edit", data={"request": "сделай шаблон"}, files={"file": ("Договор.docx", f.content)})
+        t = client.post("/api/hr/edits/template", json={"file": r.json()["file"], "name": "Договор ИИ", "kind": "contract"})
+        assert t.status_code == 200 and "ФИО" in t.json()["fields"]
+        assert client.post("/api/hr/edits/template", json={"file": "../tpl_x.docx", "name": "x"}).status_code == 404
+        assert client.get("/api/hr/download", params={"path": "tpl_x.docx"}).status_code == 404
+
+        # ИИ недоступен: замены со стрелкой всё равно работают, без них — понятная ошибка
+        llm.set_hr_edit_mock(llm.AIError("ИИ недоступен: нет связи"))
+        r = client.post("/api/hr/ai-edit", data={"request": "Иванов И.И. → Ким А.С.\nи ещё поправь дату"},
+                        files={"file": ("Договор.docx", data)})
+        assert r.status_code == 200 and "ИИ недоступен" in r.json()["note"]
+        assert "Ким А.С." in _docx_text(client.get(r.json()["download"]).content)
+        r = client.post("/api/hr/ai-edit", data={"request": "поправь дату"}, files={"file": ("Договор.docx", data)})
+        assert r.status_code == 400 and "стрелкой" in r.json()["detail"]
+
+        # ИИ ничего не нашёл менять
+        llm.set_hr_edit_mock({"changes": [], "insert": [], "note": "В документе нет даты начала работы."})
+        r = client.post("/api/hr/ai-edit", data={"request": "поменяй дату начала"}, files={"file": ("Договор.docx", data)})
+        assert r.status_code == 400 and "нет даты" in r.json()["detail"]
+        assert client.post("/api/hr/ai-edit", data={"request": "x → y"}, files={"file": ("a.doc", b"1")}).status_code == 400
+        assert client.post("/api/hr/ai-edit", data={"request": " "}, files={"file": ("a.docx", data)}).status_code in (400, 422)
+    finally:
+        llm.set_hr_edit_mock(None)
