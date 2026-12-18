@@ -1,4 +1,5 @@
 """Проверка всей цепочки без настоящих Ollama и 1С. Запуск: python -m pytest tests -q"""
+import json
 import os
 import tempfile
 import time
@@ -579,3 +580,120 @@ def test_chat_and_todo(monkeypatch):
     assert hist[0]["role"] == "user" and any(m["doc_id"] == doc_id for m in hist)
     assert client.delete("/api/chat").json()["ok"] and client.get("/api/chat").json() == []
     db.update_document(doc_id, status="rejected")
+
+
+# ---------- кадры: шаблоны, выпуск, правка, чат ----------
+
+def _docx_bytes(paragraphs, split_field=False, table_cell=""):
+    import io as _io
+    from docx import Document as _D
+    d = _D()
+    for t in paragraphs:
+        d.add_paragraph(t)
+    if split_field:  # поле, разбитое Word на несколько кусков с разным оформлением
+        p = d.add_paragraph("Должность: ")
+        p.add_run("{Долж").bold = True
+        p.add_run("ность}")
+    if table_cell:
+        d.add_table(rows=1, cols=1).rows[0].cells[0].text = table_cell
+    b = _io.BytesIO()
+    d.save(b)
+    return b.getvalue()
+
+
+def _docx_text(data: bytes) -> str:
+    import io as _io
+    from docx import Document as _D
+    from app import hr as _hr
+    return "\n".join(p.text for p in _hr._paragraphs(_D(_io.BytesIO(data))))
+
+
+def test_hr_documents():
+    import io as _io
+    import zipfile as _zip
+    from openpyxl import Workbook
+    from app import assistant, hr
+    login()
+    db.set_setting("company", {**db.get_setting("company"), "name": "ТОО «Тест»", "director": "Ахметов А.А."})
+
+    # сотрудники: один вручную, двое из Excel
+    r = client.post("/api/hr/employees", json={"fio": "Иванов Иван Иванович", "fio_rp": "Иванова Ивана Ивановича",
+                                                 "iin": "900101300123", "position": "бухгалтер", "department": "Бухгалтерия",
+                                                 "salary": "350 000", "hire_date": "2026-12-21",
+                                                 "extra": {"Испытательный_срок": "3 месяца"}})
+    assert r.status_code == 200, r.text
+    ivanov = r.json()
+    assert client.post("/api/hr/employees", json={"fio": "Петров", "iin": "123"}).status_code == 400
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["ФИО", "ИИН", "Должность", "Отдел", "Оклад", "Дата приёма", "Табельный номер"])
+    ws.append(["Сериков Нурлан Болатович", "880202400111", "менеджер", "Продажи", 400000, "2026-12-01", "T-7"])
+    ws.append(["Ким Анна Сергеевна", "", "менеджер", "Продажи", 380000, "", "T-8"])
+    ws.append(["Иванов Иван Иванович", "900101300123", "главный бухгалтер", "", "", "", ""])  # обновит, не задвоит
+    buf = _io.BytesIO()
+    wb.save(buf)
+    r = client.post("/api/hr/employees/import", files={"file": ("staff.xlsx", buf.getvalue())})
+    assert r.json() == {"added": 2, "updated": 1, "errors": []}, r.text
+    staff = client.get("/api/hr/employees").json()
+    assert len(staff) == 3
+    assert next(e for e in staff if e["id"] == ivanov["id"])["position"] == "главный бухгалтер"
+    assert next(e for e in staff if e["fio"].startswith("Сериков"))["extra"] == {"Табельный номер": "T-7"}
+
+    # шаблон: поля в тексте, разбитые на куски и в таблице
+    tpl_bytes = _docx_bytes(["ПРИКАЗ № {Номер} от {Дата}", "Принять {ФИО_РП}, ИИН {ИИН}, с {Дата_приема}, оклад {Оклад} ({Оклад_прописью}).",
+                             "Испытательный срок: {Испытательный_срок}. Основание: {Основание}."],
+                            split_field=True, table_cell="{Компания} / {Директор}")
+    assert client.post("/api/hr/templates", data={"kind": "hire"}, files={"file": ("x.doc", b"123")}).status_code == 400
+    r = client.post("/api/hr/templates", data={"kind": "hire", "name": "Приём"}, files={"file": ("Приём.docx", tpl_bytes)})
+    assert r.status_code == 200, r.text
+    tpl = r.json()
+    assert "Должность" in tpl["fields"] and "Основание" in tpl["fields"] and tpl["kind_name"] == "Приказ о приёме на работу"
+
+    # один сотрудник → docx
+    r = client.post("/api/hr/generate", json={"template_id": tpl["id"], "employee_ids": [ivanov["id"]],
+                                              "extra": {"Основание": "трудовой договор № 5"}})
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["missing"] == {} and res["file_name"].endswith(".docx")
+    text = _docx_text(client.get(res["download"]).content)
+    assert "Принять Иванова Ивана Ивановича, ИИН 900101300123, с 21.12.2026, оклад 350 000" in text
+    assert "Должность: главный бухгалтер" in text and "3 месяца" in text and "ТОО «Тест» / Ахметов А.А." in text
+    assert "трудовой договор № 5" in text and "{" not in text and "1-к" in text
+
+    # массово → zip, незаполненные поля видны
+    others = [e["id"] for e in staff if e["id"] != ivanov["id"]]
+    res = client.post("/api/hr/generate", json={"template_id": tpl["id"], "employee_ids": others}).json()
+    assert res["file_name"].endswith(".zip") and len(res["docs"]) == 2
+    assert "Основание" in res["missing"]["Ким Анна Сергеевна"]
+    z = _zip.ZipFile(_io.BytesIO(client.get(res["download"]).content))
+    assert len(z.namelist()) == 2 and any("Сериков" in n for n in z.namelist())
+    assert client.get("/api/hr/download?path=../buh.db").status_code == 404
+
+    # правка готового документа и шаблон из документа
+    ready = _docx_bytes(["Принять Петрова Петра Петровича на должность юриста с 01.12.2026."])
+    r = client.post("/api/hr/replace", data={"pairs": "Петрова Петра Петровича → Сидорова Сидора\n01.12.2026 -> 15.12.2026\nнет такого → x"},
+                    files=[("files", ("Приказ.docx", ready))])
+    assert r.status_code == 200
+    assert "Принять Сидорова Сидора на должность юриста с 15.12.2026." in _docx_text(r.content)
+    assert json.loads(r.headers["X-Replaced"])["нет такого"] == 0
+    r = client.post("/api/hr/replace", data={"pairs": "Петрова Петра Петровича → {ФИО_РП}", "save_as": "Приём юриста",
+                                             "kind": "hire"}, files=[("files", ("Приказ.docx", ready))])
+    assert r.json()["template"]["fields"] == ["ФИО_РП"]
+
+    # образцы шаблонов: трудового договора не было — добавится он и ещё 2 вида
+    assert client.post("/api/hr/templates/samples").json()["added"] == 3
+    assert client.post("/api/hr/templates/samples").json()["added"] == 0
+
+    # чат: трудовой договор по фамилии в другом падеже → дело «внести в ЕСУТД»
+    ans = assistant.answer("Сделай трудовой договор для Серикова", "admin")["text"]
+    assert "Готово" in ans and "Сериков Нурлан Болатович" in ans and "ЕСУТД" in ans
+    todo = [i for i in assistant.todo_items() if i.get("hr_id")]
+    assert len(todo) == 1 and todo[0]["action"] == "Внести трудовой договор в ЕСУТД"
+    assert client.post(f"/api/hr/docs/{todo[0]['hr_id']}/esutd").status_code == 200
+    assert not [i for i in assistant.todo_items() if i.get("hr_id")]
+    ans = assistant.answer("подготовь приказ об отпуске всем из отдела Продажи", "admin")["text"]
+    assert "Документов: 2" in ans
+    assert "для кого" in assistant.answer("сделай приказ об увольнении Жумабаеву", "admin")["text"]
+    assert hr.detect_kind("сделай перевод контрагенту") is None
+    assert len(client.get("/api/hr/journal").json()) == 6
+    assert any(h["kind"] == "contract" for h in client.get("/api/hr/templates").json())

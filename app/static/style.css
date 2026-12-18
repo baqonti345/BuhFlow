@@ -140,3 +140,13 @@ label.drop { display: block; }
 .msg.me .bubble { background: var(--accent-soft); }
 .chat-form { display: flex; gap: 8px; align-items: flex-end; }
 .chat-form textarea { flex: 1; resize: vertical; }
+
+/* кадры */
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px}
+.grid2 label{display:flex;flex-direction:column;gap:4px;font-size:13px}
+@media (max-width:700px){.grid2{grid-template-columns:1fr}}
+.chip.own{background:#fff4e0;border-color:#f0c070}
+.warn{color:#b26a00}
+.nowrap{white-space:nowrap}
+tr.click{cursor:pointer}
+.row{display:flex;align-items:center}

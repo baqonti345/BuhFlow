@@ -9,6 +9,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean --onedir --name BuhFlow ^
   --add-data "app\static;app\static" ^
   --add-data "app\mapping_default.json;app" ^
+  --add-data "app\hr_samples;app\hr_samples" ^
   --collect-all pypdfium2 ^
   --hidden-import uvicorn.logging --hidden-import uvicorn.loops.auto ^
   --hidden-import uvicorn.protocols.http.auto --hidden-import uvicorn.protocols.websockets.auto ^

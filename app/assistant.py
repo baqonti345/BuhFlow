@@ -6,7 +6,7 @@
 """
 import re
 
-from . import db, llm
+from . import db, hr, llm
 from .schema import INCOMING, KINDS
 
 SENT_INVOICE = "Счёт отправлен клиенту"
@@ -82,9 +82,10 @@ def todo_items() -> list[dict]:
         items.append({"doc_id": d["id"], "status": d["status"], "what": _what(d), "updated_at": d["updated_at"],
                       "group": "do", "action": "Отправить счёт клиенту",
                       "done_by_ai": "Счёт готов (PDF), клиенту ещё не отправлен"})
+    items += hr.todo_items()
     order = {"Разобраться с ошибкой": 0, "Проверить и одобрить": 1, "Провести в 1С": 2, "Загрузить в 1С": 3,
              "Отправить счёт клиенту": 4, "Ждём ответ контрагента": 9}
-    items.sort(key=lambda i: (order.get(i["action"], 5), i["doc_id"]))
+    items.sort(key=lambda i: (order.get(i["action"], 5), i.get("doc_id") or 0))
     return items
 
 
@@ -96,7 +97,8 @@ def todo_summary(items: list[dict] | None = None) -> str:
     for i in items:
         counts[i["action"]] = counts.get(i["action"], 0) + 1
     lines = [f"- {a}: {n}" for a, n in counts.items()]
-    top = [f"  • №{i['doc_id']}: {i['action'].lower()} — {i['what']}" for i in items if i["group"] == "do"][:5]
+    top = [f"  • {('№' + str(i['doc_id']) + ': ') if i.get('doc_id') else ''}{i['action'].lower()} — {i['what']}"
+           for i in items if i["group"] == "do"][:5]
     return "\n".join(lines + (["Первые по очереди:"] + top if top else []))
 
 
@@ -109,6 +111,7 @@ _TODO = re.compile(r"\bдел(а|о|ам|ах|у)?\b|задач|осталось
 
 HELP = ("Я умею:\n"
         "- выставить счёт клиенту по фразе: «Выставь счёт ТОО Альфа, БИН 123456789012, консультация 50 000 тг»;\n"
+        "- сделать кадровый документ по шаблону: «Сделай приказ о приёме на работу Иванову», «трудовой договор всем из отдела продаж»;\n"
         "- рассказать, что осталось проверить или провести: «Что у меня по делам?»;\n"
         "- ответить на вопрос по работе с BuhFlow и 1С.")
 
@@ -131,7 +134,10 @@ def answer(message: str, who: str = "") -> dict:
         raise db.UserError("Напишите сообщение")
     db.chat_add("user", message, who)
     doc_id = None
-    if _CREATE.search(message) and _DOC.search(message):
+    hr_text = hr.chat_request(message, who)
+    if hr_text:
+        text = hr_text
+    elif _CREATE.search(message) and _DOC.search(message):
         text, doc_id = _create_from_chat(message, who)
     elif _TODO.search(message):
         text = "Вот что сейчас ждёт вас:\n" + todo_summary() + "\nВсе пункты — в разделе «Мои дела»."

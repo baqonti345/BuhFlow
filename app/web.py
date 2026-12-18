@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import assistant, bridge, config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
+from . import assistant, bridge, hr, config, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
 from .schema import INCOMING, KINDS, STATUSES, WITH_DUE, WITH_TURNOVER, normalize
 
 SECRET_FIELDS = {("mail", "imap_password"), ("mail", "smtp_password"), ("onec", "password"), ("ai", "api_key")}
@@ -381,6 +381,182 @@ def chat_clear(_: dict = Depends(user)):
 @app.get("/api/todo")
 def todo(_: dict = Depends(user)):
     return assistant.todo_items()
+
+
+# ---------- кадры: сотрудники, шаблоны, выпуск документов ----------
+
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+class EmployeeIn(BaseModel):
+    fio: str
+    fio_rp: str = ""
+    fio_dp: str = ""
+    iin: str = ""
+    position: str = ""
+    department: str = ""
+    salary: float | str = 0
+    hire_date: str = ""
+    fire_date: str = ""
+    phone: str = ""
+    address: str = ""
+    extra: dict = {}
+    active: bool = True
+
+
+class GenerateIn(BaseModel):
+    template_id: int
+    employee_ids: list[int]
+    extra: dict = {}
+
+
+def _download(path: str, name: str) -> FileResponse:
+    return FileResponse(path, filename=name, media_type=DOCX if name.endswith(".docx") else "application/zip")
+
+
+@app.get("/api/hr/kinds")
+def hr_kinds(_: dict = Depends(user)):
+    return {"kinds": hr.KINDS, "auto": [hr.key(f) for f in hr.AUTO_FIELDS], "auto_names": hr.AUTO_FIELDS}
+
+
+@app.get("/api/hr/employees")
+def hr_employees(q: str = "", department: str = "", all: bool = False, _: dict = Depends(user)):
+    return hr.employees(q, department, active_only=not all)
+
+
+@app.post("/api/hr/employees")
+def hr_employee_add(body: EmployeeIn, u: dict = Depends(user)):
+    emp_id = hr.save_employee(body.model_dump())
+    db.log(None, "Сотрудник добавлен", body.fio, who(u))
+    return hr.employee(emp_id)
+
+
+@app.put("/api/hr/employees/{emp_id}")
+def hr_employee_save(emp_id: int, body: EmployeeIn, u: dict = Depends(user)):
+    hr.employee(emp_id)
+    hr.save_employee(body.model_dump(), emp_id)
+    db.log(None, "Сотрудник изменён", body.fio, who(u))
+    return hr.employee(emp_id)
+
+
+@app.delete("/api/hr/employees/{emp_id}")
+def hr_employee_delete(emp_id: int, u: dict = Depends(user)):
+    e = hr.employee(emp_id)
+    hr.delete_employee(emp_id)
+    db.log(None, "Сотрудник удалён", e["fio"], who(u))
+    return {"ok": True}
+
+
+@app.post("/api/hr/employees/import")
+async def hr_employees_import(file: UploadFile = File(...), u: dict = Depends(user)):
+    res = hr.import_employees(file.filename or "", await file.read())
+    db.log(None, "Загрузка сотрудников", f"новых {res['added']}, обновлено {res['updated']}", who(u))
+    return res
+
+
+@app.get("/api/hr/templates")
+def hr_templates(_: dict = Depends(user)):
+    return hr.templates()
+
+
+@app.post("/api/hr/templates")
+async def hr_template_add(file: UploadFile = File(...), name: str = Form(""), kind: str = Form("other"),
+                          u: dict = Depends(user)):
+    tpl_id = hr.save_template(name, kind, file.filename or "", await file.read())
+    t = hr.template(tpl_id)
+    db.log(None, "Шаблон загружен", f"{t['name']} ({t['kind_name']}), полей: {len(t['fields'])}", who(u))
+    return t
+
+
+@app.post("/api/hr/templates/samples")
+def hr_template_samples(u: dict = Depends(user)):
+    n = hr.add_samples()
+    if n:
+        db.log(None, "Образцы шаблонов", f"добавлено: {n}", who(u))
+    return {"added": n}
+
+
+@app.get("/api/hr/templates/{tpl_id}/file")
+def hr_template_file(tpl_id: int, _: dict = Depends(user)):
+    t = hr.template(tpl_id)
+    return _download(t["file_path"], t["file_name"] or f"{t['name']}.docx")
+
+
+@app.delete("/api/hr/templates/{tpl_id}")
+def hr_template_delete(tpl_id: int, u: dict = Depends(user)):
+    t = hr.template(tpl_id)
+    hr.delete_template(tpl_id)
+    db.log(None, "Шаблон удалён", t["name"], who(u))
+    return {"ok": True}
+
+
+@app.post("/api/hr/generate")
+def hr_generate(body: GenerateIn, u: dict = Depends(user)):
+    res = hr.generate(body.template_id, body.employee_ids, body.extra, who(u))
+    return {"docs": res["docs"], "missing": res["missing"], "file_name": res["file_name"],
+            "download": f"/api/hr/download?path={Path(res['file']).name}"}
+
+
+@app.get("/api/hr/download")
+def hr_download(path: str, _: dict = Depends(user)):
+    p = hr.hr_dir() / Path(path).name  # только файлы из папки кадров
+    if not p.exists() or not p.name.startswith(("doc_", "pack_")):
+        raise HTTPException(404, "Файл не найден")
+    for d in hr.journal(1000):
+        if Path(d["file_path"]).name == p.name:
+            return _download(*hr.doc_file(d["id"]))
+    return _download(str(p), "Кадровые документы.zip")
+
+
+@app.get("/api/hr/journal")
+def hr_journal(_: dict = Depends(user)):
+    return hr.journal()
+
+
+@app.get("/api/hr/docs/{doc_id}/file")
+def hr_doc_file(doc_id: int, _: dict = Depends(user)):
+    return _download(*hr.doc_file(doc_id))
+
+
+@app.post("/api/hr/docs/{doc_id}/esutd")
+def hr_doc_esutd(doc_id: int, u: dict = Depends(user)):
+    hr.mark_esutd(doc_id, who(u))
+    return {"ok": True}
+
+
+@app.post("/api/hr/replace")
+async def hr_replace(files: list[UploadFile] = File(...), pairs: str = Form(...), save_as: str = Form(""),
+                     kind: str = Form("other"), u: dict = Depends(user)):
+    """Правка готовых документов заменами «было → стало». save_as — сохранить результат как шаблон."""
+    pp = hr.parse_pairs(pairs)
+    if not pp:
+        raise db.UserError("Напишите замены по строкам: «Иванов Иван Иванович → {ФИО}»")
+    out, counts = [], {}
+    for f in files:
+        name = f.filename or "документ.docx"
+        if not name.lower().endswith(".docx"):
+            raise db.UserError(f"{name}: нужен файл Word .docx")
+        data, c = hr.replace_text(await f.read(), pp)
+        for k, n in c.items():
+            counts[k] = counts.get(k, 0) + n
+        out.append((name, data))
+    if save_as and len(out) == 1:
+        tpl_id = hr.save_template(save_as, kind, out[0][0], out[0][1])
+        db.log(None, "Шаблон из документа", save_as, who(u))
+        return JSONResponse({"template": hr.template(tpl_id), "counts": counts})
+    db.log(None, "Правка документов", f"файлов: {len(out)}, замен: {sum(counts.values())}", who(u))
+    headers = {"X-Replaced": json.dumps(counts, ensure_ascii=True)}
+    if len(out) == 1:
+        from urllib.parse import quote
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(out[0][0])}"
+        return Response(out[0][1], media_type=DOCX, headers=headers)
+    buf = BytesIO()
+    import zipfile
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in out:
+            z.writestr(name, data)
+    headers["Content-Disposition"] = "attachment; filename*=UTF-8''%D0%98%D1%81%D0%BF%D1%80%D0%B0%D0%B2%D0%BB%D0%B5%D0%BD%D0%BE.zip"
+    return Response(buf.getvalue(), media_type="application/zip", headers=headers)
 
 
 @app.get("/api/export.xlsx")

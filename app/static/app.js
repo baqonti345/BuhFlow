@@ -38,7 +38,7 @@ function go(view, arg) {
   $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === view));
   const views = { queue: () => listView('review,approved', 'На проверку', true), all: () => listView('', 'Все документы', true),
     clarify: () => listView('clarify', 'Ждут уточнения'), errors: () => listView('error', 'Ошибки'),
-    doc: () => docView(arg), todo: todoView, chat: chatView, invoice: newInvoice, manual: newManual, log: logView, settings: settingsView };
+    doc: () => docView(arg), todo: todoView, chat: chatView, hr: () => hrView(arg), invoice: newInvoice, manual: newManual, log: logView, settings: settingsView };
   (views[view] || views.queue)();
   window.scrollTo(0, 0);
 }
@@ -347,13 +347,13 @@ async function todoView() {
     const items = await api('/api/todo');
     refreshCounts();
     const block = (title, list) => list.length ? `<div class="card todo"><h2>${title} <span class="muted">${list.length}</span></h2>
-      ${list.map((i) => `<div class="todo-row" data-id="${i.doc_id}">
-        <div><b>${esc(i.action)}</b> <span class="muted">· №${i.doc_id}</span>
+      ${list.map((i) => `<div class="todo-row" data-id="${i.doc_id || ''}" data-hr="${i.hr_id || ''}">
+        <div><b>${esc(i.action)}</b> <span class="muted">${i.doc_id ? '· №' + i.doc_id : '· кадры'}</span>
           <div>${esc(i.what)}</div><div class="small muted">${esc(i.done_by_ai)}</div></div>
         <div class="small muted">${esc((i.updated_at || '').slice(5, 16))}</div></div>`).join('')}</div>` : '';
     const doNow = items.filter((i) => i.group === 'do'), wait = items.filter((i) => i.group === 'wait');
     $('#todo').innerHTML = (block('Сделать', doNow) + block('Ждём других', wait)) || '<div class="empty">Дел нет: всё проверено и проведено 🎉</div>';
-    $$('#todo .todo-row').forEach((r) => (r.onclick = () => go('doc', +r.dataset.id)));
+    $$('#todo .todo-row').forEach((r) => (r.onclick = () => (r.dataset.hr ? go('hr', 'journal') : go('doc', +r.dataset.id))));
   }
   await guard(load)();
   REFRESH = setInterval(() => { if (VIEW === 'todo' && document.visibilityState === 'visible') guard(load)(); }, 10000);
@@ -367,6 +367,7 @@ async function chatView() {
       <div class="chips" id="chatHints">
         <button class="chip" data-t="Что у меня по делам?">Что у меня по делам?</button>
         <button class="chip" data-t="Выставь счёт ТОО ..., БИН ..., услуги ... тг">Выставить счёт клиенту</button>
+        <button class="chip" data-t="Сделай приказ о приёме на работу ...">Приказ о приёме</button>
         <button class="chip" data-t="Что ты умеешь?">Что ты умеешь?</button></div>
       <form id="chatForm" class="chat-form"><textarea class="in" id="chatIn" rows="2" placeholder="Например: выставь счёт ТОО Альфа, БИН 123456789012, консультация 50 000 тг"></textarea>
         <button class="btn primary" id="chatSend">Отправить</button></form></div>`;
@@ -393,6 +394,194 @@ async function chatView() {
   $('#chatIn').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send($('#chatIn').value); } };
   $$('#chatHints .chip').forEach((c) => (c.onclick = () => { const t = c.dataset.t; if (t.includes('...')) { $('#chatIn').value = t; $('#chatIn').focus(); } else send(t); }));
   $('#chatClear').onclick = guard(async () => { await api('/api/chat', { method: 'DELETE' }); hist = []; render(hist); });
+}
+
+// ---------- кадры ----------
+let HR_TAB = 'make', HR_META = null;
+const hrKey = (s) => String(s || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/[\s_\-]+/g, '_');
+async function hrView(tab) {
+  if (tab) HR_TAB = tab;
+  HR_META = HR_META || await api('/api/hr/kinds');
+  const tabs = { make: 'Выпустить документы', staff: 'Сотрудники', tpl: 'Шаблоны', edit: 'Правка документа', journal: 'Журнал' };
+  $('#main').innerHTML = `<div class="top"><h1>Кадры</h1><div class="grow"></div>
+      <span class="muted small">Трудовые договоры и приказы по вашим шаблонам Word</span></div>
+    <div class="tabs">${Object.entries(tabs).map(([k, v]) => `<button data-t="${k}" class="${k === HR_TAB ? 'active' : ''}">${v}</button>`).join('')}</div>
+    <div id="tab"></div>`;
+  $$('.tabs button').forEach((b) => (b.onclick = () => hrView(b.dataset.t)));
+  await guard(({ make: hrMake, staff: hrStaff, tpl: hrTpl, edit: hrEdit, journal: hrJournal })[HR_TAB])();
+}
+
+function hrDownload(url) { const a = document.createElement('a'); a.href = url; a.download = ''; document.body.appendChild(a); a.click(); a.remove(); }
+
+async function hrMake() {
+  const [tpls, staff] = await Promise.all([api('/api/hr/templates'), api('/api/hr/employees')]);
+  const tab = $('#tab');
+  if (!tpls.length || !staff.length) {
+    tab.innerHTML = `<div class="card"><h2>С чего начать</h2><ol>
+      <li>${tpls.length ? '✓' : ''} Загрузите шаблоны на вкладке «Шаблоны» — свои или готовые образцы.</li>
+      <li>${staff.length ? '✓' : ''} Добавьте сотрудников на вкладке «Сотрудники» — по одному или списком из Excel.</li>
+      <li>Вернитесь сюда: выберите шаблон и людей — BuhFlow сделает документы.</li></ol></div>`;
+    return;
+  }
+  const deps = [...new Set(staff.map((e) => e.department).filter(Boolean))];
+  tab.innerHTML = `<div class="card"><h2>1. Какой документ</h2>
+      <select class="in" id="hrTpl">${tpls.map((t) => `<option value="${t.id}">${esc(t.kind_name)} — ${esc(t.name)}</option>`).join('')}</select>
+      <div id="hrExtra"></div></div>
+    <div class="card"><h2>2. Для кого <span class="muted" id="hrSel"></span></h2>
+      <div class="row" style="gap:8px;margin-bottom:8px"><input class="in" id="hrQ" placeholder="Поиск по ФИО, ИИН, должности" style="max-width:280px">
+        ${deps.length ? `<select class="in" id="hrDep" style="max-width:220px"><option value="">Все отделы</option>${deps.map((d) => `<option>${esc(d)}</option>`).join('')}</select>` : ''}
+        <button class="btn" id="hrAll">Выбрать всех видимых</button><button class="btn" id="hrNone">Снять</button></div>
+      <table class="list"><thead><tr><th></th><th>ФИО</th><th>Должность</th><th>Отдел</th><th>ИИН</th></tr></thead><tbody id="hrRows"></tbody></table></div>
+    <div class="card"><button class="btn primary" id="hrGo">Сделать документы</button> <span class="muted small">Один сотрудник — файл Word, несколько — архив .zip</span>
+      <div id="hrRes"></div></div>`;
+  const chosen = new Set();
+  const visible = () => {
+    const q = $('#hrQ').value.toLowerCase(), dep = $('#hrDep')?.value || '';
+    return staff.filter((e) => (!dep || e.department === dep) && (!q || [e.fio, e.iin, e.position, e.department].join(' ').toLowerCase().includes(q)));
+  };
+  const rows = () => {
+    $('#hrRows').innerHTML = visible().map((e) => `<tr><td><input type="checkbox" data-id="${e.id}" ${chosen.has(e.id) ? 'checked' : ''}></td>
+      <td>${esc(e.fio)}</td><td>${esc(e.position)}</td><td>${esc(e.department)}</td><td>${esc(e.iin)}</td></tr>`).join('');
+    $$('#hrRows input').forEach((c) => (c.onchange = () => { c.checked ? chosen.add(+c.dataset.id) : chosen.delete(+c.dataset.id); $('#hrSel').textContent = chosen.size ? `выбрано: ${chosen.size}` : ''; }));
+    $('#hrSel').textContent = chosen.size ? `выбрано: ${chosen.size}` : '';
+  };
+  const extra = () => {
+    const t = tpls.find((x) => x.id === +$('#hrTpl').value);
+    const own = (t?.fields || []).filter((f) => !HR_META.auto.includes(hrKey(f)));
+    $('#hrExtra').innerHTML = own.length ? `<p class="muted small">Эти поля не из карточки сотрудника — заполните для всех выбранных (пустые останутся как есть; своё значение у человека можно задать в его карточке):</p>
+      <div class="grid2">${own.map((f) => `<label>${esc(f.replace(/_/g, ' '))}<input class="in" data-f="${esc(f)}"></label>`).join('')}</div>`
+      : `<p class="muted small">Все поля шаблона заполнятся из карточек сотрудников и настроек компании.</p>`;
+  };
+  $('#hrTpl').onchange = extra; $('#hrQ').oninput = rows; if ($('#hrDep')) $('#hrDep').onchange = rows;
+  $('#hrAll').onclick = () => { visible().forEach((e) => chosen.add(e.id)); rows(); };
+  $('#hrNone').onclick = () => { chosen.clear(); rows(); };
+  $('#hrGo').onclick = guard(async () => {
+    if (!chosen.size) throw new Error('Отметьте сотрудников');
+    const ex = {}; $$('#hrExtra input').forEach((i) => { if (i.value.trim()) ex[i.dataset.f] = i.value.trim(); });
+    const r = await api('/api/hr/generate', { method: 'POST', body: { template_id: +$('#hrTpl').value, employee_ids: [...chosen], extra: ex } });
+    const miss = Object.entries(r.missing || {});
+    $('#hrRes').innerHTML = `<p>Готово: ${r.docs.length} шт. <a href="${r.download}">Скачать «${esc(r.file_name)}»</a></p>
+      ${miss.length ? `<p class="warn small">Не заполнены поля: ${miss.map(([fio, f]) => `${esc(fio)} — ${esc(f.join(', '))}`).join('; ')}. В файле они остались в скобках.</p>` : ''}`;
+    hrDownload(r.download); refreshCounts(); toast('Документы готовы');
+  });
+  extra(); rows();
+}
+
+function empForm(e = {}) {
+  const f = (k, label, ph = '', type = 'text') => `<label>${label}<input class="in" name="${k}" type="${type}" value="${esc(e[k] ?? '')}" placeholder="${ph}"></label>`;
+  const extra = Object.entries(e.extra || {}).map(([k, v]) => `${k} = ${v}`).join('\n');
+  modal(`<h2>${e.id ? 'Сотрудник' : 'Новый сотрудник'}</h2><form id="empF" class="grid2">
+    ${f('fio', 'ФИО', 'Иванов Иван Иванович')}${f('iin', 'ИИН', '12 цифр')}
+    ${f('fio_rp', 'ФИО — кого? (принять …)', 'Иванова Ивана Ивановича')}${f('fio_dp', 'ФИО — кому? (предоставить …)', 'Иванову Ивану Ивановичу')}
+    ${f('position', 'Должность')}${f('department', 'Отдел')}${f('salary', 'Оклад, ₸')}${f('hire_date', 'Дата приёма', '', 'date')}
+    ${f('fire_date', 'Дата увольнения', '', 'date')}${f('phone', 'Телефон')}${f('address', 'Адрес')}
+    <label style="grid-column:1/-1">Свои поля для шаблонов — по строке «Поле = значение»<textarea class="in" name="extra" rows="3" placeholder="Испытательный_срок = 3 месяца">${esc(extra)}</textarea></label>
+    </form><div class="row" style="gap:8px;margin-top:12px"><button class="btn primary" id="empSave">Сохранить</button>
+    ${e.id ? '<button class="btn red" id="empDel">Удалить</button>' : ''}<button class="btn" onclick="closeModal()">Отмена</button></div>`);
+  $('#empSave').onclick = guard(async () => {
+    const body = Object.fromEntries(new FormData($('#empF')));
+    body.extra = Object.fromEntries(String(body.extra || '').split('\n').map((l) => l.split('=')).filter((p) => p.length > 1 && p[0].trim())
+      .map(([k, ...v]) => [k.trim().replace(/\s+/g, '_'), v.join('=').trim()]));
+    await api(e.id ? `/api/hr/employees/${e.id}` : '/api/hr/employees', { method: e.id ? 'PUT' : 'POST', body });
+    closeModal(); toast('Сохранено'); hrView('staff');
+  });
+  if (e.id) $('#empDel').onclick = guard(async () => {
+    if (!confirm(`Удалить ${e.fio} из справочника? Выпущенные документы останутся в журнале.`)) return;
+    await api(`/api/hr/employees/${e.id}`, { method: 'DELETE' }); closeModal(); hrView('staff');
+  });
+}
+
+async function hrStaff() {
+  const staff = await api('/api/hr/employees?all=true');
+  $('#tab').innerHTML = `<div class="card"><div class="row" style="gap:8px"><button class="btn primary" id="empAdd">＋ Сотрудник</button>
+      <label class="btn">Загрузить список из Excel<input type="file" id="empImp" accept=".xlsx,.csv" hidden></label>
+      <span class="muted small">Первая строка — заголовки: ФИО, ИИН, Должность, Отдел, Оклад, Дата приёма… Другие колонки станут своими полями.</span></div></div>
+    <div class="card">${staff.length ? `<table class="list"><thead><tr><th>ФИО</th><th>Должность</th><th>Отдел</th><th>Оклад</th><th>Принят</th><th>ИИН</th></tr></thead><tbody>
+      ${staff.map((e) => `<tr class="click" data-id="${e.id}" style="${e.active ? '' : 'opacity:.5'}"><td>${esc(e.fio)}</td><td>${esc(e.position)}</td><td>${esc(e.department)}</td>
+        <td>${e.salary ? money(e.salary) : ''}</td><td>${dateRu(e.hire_date)}</td><td>${esc(e.iin)}</td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty">Сотрудников пока нет</div>'}</div>`;
+  $('#empAdd').onclick = () => empForm();
+  $$('#tab tr.click').forEach((r) => (r.onclick = () => empForm(staff.find((e) => e.id === +r.dataset.id))));
+  $('#empImp').onchange = guard(async (ev) => {
+    const fd = new FormData(); fd.append('file', ev.target.files[0]);
+    const r = await api('/api/hr/employees/import', { method: 'POST', body: fd });
+    toast(`Новых: ${r.added}, обновлено: ${r.updated}` + (r.errors.length ? `, ошибок: ${r.errors.length}` : ''), !!r.errors.length);
+    if (r.errors.length) alert(r.errors.join('\n'));
+    hrView('staff');
+  });
+}
+
+async function hrTpl() {
+  const tpls = await api('/api/hr/templates');
+  const kinds = HR_META.kinds;
+  $('#tab').innerHTML = `<div class="card"><h2>Как сделать шаблон</h2>
+      <p class="small">Откройте свой документ в Word и вместо данных человека напишите поля в фигурных скобках, например
+      <b>{ФИО}</b>, <b>{ИИН}</b>, <b>{Должность}</b>, <b>{Оклад}</b>, <b>{Дата_приема}</b>. Можно придумать свои: {Испытательный_срок}, {Дата_с}.
+      Нет времени переделывать? Вкладка «Правка документа» сделает шаблон из готового приказа.</p>
+      <p class="small muted">Заполняются сами: ${HR_META.auto_names.map((n) => '{' + esc(n) + '}').join(' ')}. ФИО_РП — «кого?», ФИО_ДП — «кому?».</p>
+      <form id="tplF" class="row" style="gap:8px;flex-wrap:wrap"><select class="in" name="kind" style="max-width:240px">${Object.entries(kinds).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select>
+        <input class="in" name="name" placeholder="Название (необязательно)" style="max-width:240px"><input type="file" name="file" accept=".docx">
+        <button class="btn primary">Загрузить шаблон</button></form>
+      <p><button class="btn" id="tplSamples">Добавить готовые образцы: договор и 3 приказа</button></p></div>
+    <div class="card">${tpls.length ? `<table class="list"><thead><tr><th>Вид</th><th>Название</th><th>Поля</th><th></th></tr></thead><tbody>
+      ${tpls.map((t) => `<tr><td>${esc(t.kind_name)}</td><td>${esc(t.name)}</td>
+        <td class="small">${t.fields.map((f) => `<span class="chip ${HR_META.auto.includes(hrKey(f)) ? '' : 'own'}">${esc(f)}</span>`).join(' ') || '<span class="warn">полей нет</span>'}</td>
+        <td class="nowrap"><a href="/api/hr/templates/${t.id}/file">Скачать</a> · <a href="#" data-del="${t.id}">Удалить</a></td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty">Шаблонов пока нет</div>'}</div>`;
+  $('#tplF').onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    if (!fd.get('file')?.name) throw new Error('Выберите файл .docx');
+    const t = await api('/api/hr/templates', { method: 'POST', body: fd });
+    toast(t.fields.length ? `Шаблон загружен, полей: ${t.fields.length}` : 'Шаблон загружен, но полей {…} в нём нет', !t.fields.length);
+    hrView('tpl');
+  });
+  $('#tplSamples').onclick = guard(async () => { const r = await api('/api/hr/templates/samples', { method: 'POST' }); toast(r.added ? `Добавлено образцов: ${r.added}` : 'Шаблоны этих видов уже есть'); hrView('tpl'); });
+  $$('a[data-del]').forEach((a) => (a.onclick = guard(async (e) => { e.preventDefault(); if (!confirm('Удалить шаблон?')) return; await api(`/api/hr/templates/${a.dataset.del}`, { method: 'DELETE' }); hrView('tpl'); })));
+}
+
+async function hrEdit() {
+  const kinds = HR_META.kinds;
+  $('#tab').innerHTML = `<div class="card"><h2>Поменять данные в готовых документах</h2>
+    <p class="small">Загрузите один или несколько файлов Word и напишите замены по строкам. Оформление сохранится.</p>
+    <form id="edF"><input type="file" name="files" accept=".docx" multiple>
+      <textarea class="in" name="pairs" rows="5" style="margin-top:8px" placeholder="Иванов Иван Иванович → Петров Пётр Петрович&#10;01.12.2026 → 15.12.2026&#10;менеджер → старший менеджер"></textarea>
+      <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn primary">Заменить и скачать</button></div>
+      <details style="margin-top:12px"><summary>Сделать из документа шаблон</summary>
+        <p class="small">Замените данные человека на поля, например «Иванов Иван Иванович → {ФИО}», «Иванова Ивана Ивановича → {ФИО_РП}», «900101300123 → {ИИН}».</p>
+        <div class="row" style="gap:8px;flex-wrap:wrap"><input class="in" name="save_as" placeholder="Название шаблона" style="max-width:260px">
+          <select class="in" name="kind" style="max-width:240px">${Object.entries(kinds).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select>
+          <button class="btn" id="edTpl">Сохранить как шаблон</button></div></details></form><div id="edRes"></div></div>`;
+  const run = guard(async (asTpl) => {
+    const fd = new FormData($('#edF'));
+    if (!fd.getAll('files').filter((f) => f.name).length) throw new Error('Выберите файл .docx');
+    if (!asTpl) fd.set('save_as', '');
+    else if (!String(fd.get('save_as')).trim()) throw new Error('Напишите название шаблона');
+    const r = await fetch('/api/hr/replace', { method: 'POST', body: fd });
+    if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || 'Ошибка ' + r.status); }
+    if ((r.headers.get('content-type') || '').includes('json')) {
+      const d = await r.json(); toast(`Шаблон «${d.template.name}» сохранён, полей: ${d.template.fields.length}`); return hrView('tpl');
+    }
+    const counts = JSON.parse(r.headers.get('X-Replaced') || '{}');
+    const name = decodeURIComponent((r.headers.get('content-disposition') || '').split("''")[1] || 'документ.docx');
+    const url = URL.createObjectURL(await r.blob()); const a = document.createElement('a'); a.href = url; a.download = name; a.click();
+    const zero = Object.entries(counts).filter(([, n]) => !n).map(([k]) => k);
+    $('#edRes').innerHTML = `<p>Готово: ${Object.entries(counts).map(([k, n]) => `«${esc(k)}» — ${n}`).join(', ')}.</p>
+      ${zero.length ? `<p class="warn small">Не нашёл в тексте: ${zero.map(esc).join(', ')}. Проверьте написание (регистр букв, пробелы).</p>` : ''}`;
+  });
+  $('#edF').onsubmit = (e) => { e.preventDefault(); run(false); };
+  $('#edTpl').onclick = (e) => { e.preventDefault(); run(true); };
+}
+
+async function hrJournal() {
+  const list = await api('/api/hr/journal');
+  $('#tab').innerHTML = `<div class="card">${list.length ? `<table class="list"><thead><tr><th>№</th><th>Документ</th><th>Сотрудник</th><th>Создан</th><th>ЕСУТД</th><th></th></tr></thead><tbody>
+    ${list.map((d) => `<tr><td>${esc(d.number)}</td><td>${esc(d.kind_name)}</td><td>${esc(d.fio)}</td><td class="small">${esc(d.created_at.slice(0, 16))}<br>${esc(d.created_by)}</td>
+      <td class="small">${!d.esutd_due ? '—' : d.esutd_done ? '✓ внесено' : `до ${dateRu(d.esutd_due)} <button class="btn sm" data-es="${d.id}">Внесено</button>`}</td>
+      <td><a href="/api/hr/docs/${d.id}/file">Скачать</a></td></tr>`).join('')}</tbody></table>
+    <p class="small muted">ЕСУТД — единая система учёта трудовых договоров (enbek.kz). Договор вносят в течение 5 рабочих дней после подписания, прекращение — в течение 3. Праздники в сроке не учтены.</p>`
+    : '<div class="empty">Документов пока нет</div>'}</div>`;
+  $$('button[data-es]').forEach((b) => (b.onclick = guard(async () => { await api(`/api/hr/docs/${b.dataset.es}/esutd`, { method: 'POST' }); refreshCounts(); hrView('journal'); })));
 }
 
 // ---------- настройки ----------

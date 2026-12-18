@@ -108,6 +108,8 @@ def init() -> str | None:
     """Создаёт таблицы и администратора. Возвращает сгенерированный пароль (если создан)."""
     with connect() as con:
         con.executescript(SCHEMA)
+        from . import hr  # кадровые таблицы (импорт здесь, чтобы не было круговой зависимости)
+        con.executescript(hr.SCHEMA)
         if con.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
             return None
     password = config.ADMIN_PASSWORD or secrets.token_urlsafe(8)
