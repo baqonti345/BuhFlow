@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Согласование договора</title>
+  <link rel="icon" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="portal" id="root"><div class="empty">Загрузка…</div></div>
+<div class="modal-bg" id="modalBg"><div class="modal" id="modal"></div></div>
+<div id="toast"></div>
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const dateRu = (s) => (s && /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10).split('-').reverse().join('.') : s || '');
+const TOKEN = location.pathname.split('/').pop();
+const BASE = '/api/portal/' + TOKEN;
+let P = null;
+
+async function api(path, opts = {}) {
+  const o = { headers: {}, ...opts };
+  if (o.body) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(o.body); }
+  const r = await fetch(BASE + path, o);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || 'Ошибка ' + r.status);
+  return data;
+}
+function toast(msg, err = false) { const t = $('#toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : ''); clearTimeout(t._h); t._h = setTimeout(() => (t.className = ''), err ? 5000 : 2500); }
+const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
+function modal(html) { $('#modal').innerHTML = html; $('#modalBg').classList.add('open'); }
+function closeModal() { $('#modalBg').classList.remove('open'); }
+$('#modalBg').onclick = (e) => { if (e.target.id === 'modalBg') closeModal(); };
+const seg = (d) => d.map((s) => (s.t === 'eq' ? esc(s.s) : `<${s.t}>${esc(s.s)}</${s.t}>`)).join('');
+const tbl = (rows) => `<table class="ctt">${(rows || []).map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</table>`;
+const ST = { pending: 'ждёт ответа юриста', accepted: 'принята', rejected: 'отклонена', countered: 'юрист предложил свою редакцию' };
+const ROLE = { client: 'вы', lawyer: 'юрист', sales: 'менеджер', admin: 'менеджер' };
+
+function render() {
+  const can = P.can_edit;
+  const changesFor = (id) => P.changes.filter((c) => c.block_id === id || (c.kind === 'insert' && c.after_block === id));
+  const cmFor = (id) => P.comments.filter((c) => c.block_id === id);
+  const prop = (c) => `<div class="prop"><span class="badge st-${c.status}">${c.kind === 'insert' ? 'Новый абзац' : c.kind === 'delete' ? 'Удалить абзац' : 'Ваша правка'}: ${esc(ST[c.status] || c.status_name)}</span>
+    <div class="diff" style="margin-top:4px">${seg(c.diff)}</div>${c.decision ? `<div class="small" style="margin-top:3px"><b>Юрист:</b> ${esc(c.decision)}</div>` : ''}
+    ${can && c.status === 'pending' ? `<button class="btn sm" data-wd="${c.id}" style="margin-top:4px">Отозвать</button>` : ''}</div>`;
+  const general = P.comments.filter((c) => !c.block_id);
+  $('#root').innerHTML = `
+    <div class="hdr"><h1>Договор № ${esc(P.number)} от ${dateRu(P.date)}</h1><span class="badge st-${P.status}">${esc(P.status_name)}</span></div>
+    <div class="muted" style="margin-bottom:10px">${esc(P.company)} → ${esc(P.party)} · версия ${P.version} · ссылка действует до ${dateRu(P.expires_at)}</div>
+    ${can ? `<div class="card small">Как согласовать: наведите на абзац и нажмите <b>✎ Изменить</b>, <b>＋ Абзац</b>, <b>✕ Удалить</b> или <b>💬</b>.
+      Ваши правки не меняют договор сразу — их рассмотрит юрист. Когда закончите, нажмите <b>«Отправить на проверку»</b>.
+      Удобнее в Word? Скачайте файл, внесите изменения (можно в режиме рецензирования) и отправьте менеджеру.</div>`
+      : P.status === 'client_word' ? '<div class="banner">Вы скачали договор в Word. Внесите изменения в файле и отправьте его менеджеру — он загрузит файл, и правки попадут к юристу.</div>'
+      : P.status === 'review' ? '<div class="banner">Договор на проверке у юриста. Ответы по вашим правкам появятся здесь.</div>' : ''}
+    <div class="bar">${can ? '<button class="btn primary" id="submit">Отправить на проверку</button>' : ''}
+      <a class="btn" target="_blank" href="${BASE}/pdf">PDF</a>${can || P.status === 'client_word' ? '<button class="btn" id="word">Скачать Word</button>' : ''}
+      <button class="btn" id="gcm">💬 Общий комментарий</button></div>
+    <div class="paper">${P.blocks.map((b) => `<div class="blk ${b.kind === 'h' ? 'h' : ''} ${changesFor(b.id).some((c) => c.status === 'pending') ? 'chg' : ''}" data-b="${esc(b.id)}">
+      ${b.kind === 'table' ? tbl(b.rows) : `<span class="tx">${esc(b.text)}</span>`}
+      <span class="tools">${can ? `<button data-ed="${esc(b.id)}">✎ Изменить</button><button data-ins="${esc(b.id)}">＋ Абзац</button>${b.kind !== 'h' ? `<button data-del="${esc(b.id)}">✕ Удалить</button>` : ''}` : ''}<button data-cm="${esc(b.id)}">💬</button></span>
+      ${changesFor(b.id).map(prop).join('')}
+      ${cmFor(b.id).map((c) => `<div class="cmt ${c.role}"><div class="who">${esc(c.role === 'client' ? c.author : (ROLE[c.role] || c.author))} · ${esc(c.ts.slice(5, 16))}</div>${esc(c.text)}</div>`).join('')}
+    </div>`).join('')}</div>
+    ${general.length ? `<div class="card" style="margin-top:14px"><h3>Общие комментарии</h3>${general.map((c) => `<div class="cmt ${c.role}"><div class="who">${esc(c.role === 'client' ? c.author : (ROLE[c.role] || c.author))} · ${esc(c.ts.slice(5, 16))}</div>${esc(c.text)}</div>`).join('')}</div>` : ''}`;
+
+  const blockText = (id) => P.blocks.find((b) => b.id === id).text;
+  const send = (body) => guard(async () => { P = await api('/changes', { method: 'POST', body }); closeModal(); toast('Правка сохранена — её увидит юрист'); render(); });
+  $$('[data-ed]').forEach((b) => (b.onclick = () => edit('Изменить абзац', blockText(b.dataset.ed), (t) => send({ kind: 'edit', block_id: b.dataset.ed, text: t })())));
+  $$('[data-ins]').forEach((b) => (b.onclick = () => edit('Новый абзац после этого', '', (t) => send({ kind: 'insert', block_id: b.dataset.ins, text: t })())));
+  $$('[data-del]').forEach((b) => (b.onclick = () => { if (confirm('Предложить удалить этот абзац?')) send({ kind: 'delete', block_id: b.dataset.del })(); }));
+  $$('[data-wd]').forEach((b) => (b.onclick = guard(async () => { P = await api('/changes/' + b.dataset.wd, { method: 'DELETE' }); render(); })));
+  $$('[data-cm]').forEach((b) => (b.onclick = () => comment(b.dataset.cm)));
+  $('#gcm').onclick = () => comment(null);
+  if ($('#word')) $('#word').onclick = () => {
+    if (P.status === 'client' && !confirm('После скачивания Word правки на этой странице закроются: изменения нужно будет внести в файл и отправить менеджеру. Продолжить?')) return;
+    location.href = BASE + '/word'; setTimeout(load, 1500);
+  };
+  if ($('#submit')) $('#submit').onclick = guard(async () => {
+    const n = P.changes.filter((c) => c.status === 'pending').length;
+    if (!confirm(n ? `Отправить юристу ваши правки (${n})?` : 'Правок нет. Отправить договор как согласованный с вашей стороны?')) return;
+    P = await api('/submit', { method: 'POST' }); toast('Отправлено на проверку'); render();
+  });
+}
+
+function edit(title, text, onSave) {
+  modal(`<h2>${esc(title)}</h2><textarea class="in" id="eT" rows="8">${esc(text)}</textarea>
+    <p class="hint">Для таблицы: каждая строка — отдельной строкой, ячейки через «|».</p>
+    <div class="actions"><button class="btn" id="eC">Отмена</button><button class="btn primary" id="eS">Предложить</button></div>`);
+  $('#eC').onclick = closeModal; $('#eS').onclick = () => onSave($('#eT').value);
+  $('#eT').focus();
+}
+function comment(blockId) {
+  modal(`<h2>${blockId ? 'Комментарий к абзацу' : 'Общий комментарий'}</h2><textarea class="in" id="cT" rows="5"></textarea>
+    <div class="actions"><button class="btn" id="cC">Отмена</button><button class="btn primary" id="cS">Отправить</button></div>`);
+  $('#cC').onclick = closeModal;
+  $('#cS').onclick = guard(async () => { P = await api('/comments', { method: 'POST', body: { block_id: blockId, text: $('#cT').value } }); closeModal(); render(); });
+  $('#cT').focus();
+}
+async function load() {
+  try { P = await api(''); render(); } catch (e) { $('#root').innerHTML = `<div class="card login"><h2>Договор недоступен</h2><p>${esc(e.message)}</p></div>`; }
+}
+load();
+</script>
+</body>
+</html>
