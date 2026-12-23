@@ -6,7 +6,7 @@
 """
 import re
 
-from . import db, llm
+from . import db, llm, skills
 from .schema import INCOMING, KINDS
 
 SENT_INVOICE = "Счёт отправлен клиенту"
@@ -106,10 +106,15 @@ _CREATE = re.compile(r"выстав|созда|оформ|сдела|подго�
 _DOC = re.compile(r"сч[её]т|акт|накладн|фактур|авр", re.I)
 _OTHER_DOC = re.compile(r"\bакт|накладн|фактур|\bавр", re.I)
 _TODO = re.compile(r"\bдел(а|о|ам|ах|у)?\b|задач|осталось|провест|провед|провери|висит|не забы|напомн|что сегодня", re.I)
+# «Как оформить счёт-фактуру?» — вопрос о правилах, а не просьба создать документ или показать дела
+_ASK = re.compile(r"\s*(как|какой|какая|какие|каким|какую|в какой|в какие|до какого|сколько|когда|кто|зачем|почему|"
+                  r"нужн[оаы]? ли|можно ли|надо ли|обязан|должен|что такое|что будет|чем)\b", re.I)
+_MY_TODO = re.compile(r"осталось|висит|у меня|\bдел(а|ам|ах)\b", re.I)
 
 HELP = ("Я умею:\n"
         "- выставить счёт клиенту по фразе: «Выставь счёт ТОО Альфа, БИН 123456789012, консультация 50 000 тг»;\n"
         "- рассказать, что осталось проверить или провести: «Что у меня по делам?»;\n"
+        "- ответить на вопрос по налогам и бухучёту Казахстана со ссылкой на закон: «Какой срок сдачи НДС?»;\n"
         "- ответить на вопрос по работе с BuhFlow и 1С.")
 
 
@@ -131,18 +136,26 @@ def answer(message: str, who: str = "") -> dict:
         raise db.UserError("Напишите сообщение")
     db.chat_add("user", message, who)
     doc_id = None
-    if _CREATE.search(message) and _DOC.search(message):
+    about_law = bool(_ASK.match(message)) and not _MY_TODO.search(message) and bool(skills.select(message))
+    if not about_law and _CREATE.search(message) and _DOC.search(message):
         text, doc_id = _create_from_chat(message, who)
-    elif _TODO.search(message):
+    elif not about_law and _TODO.search(message):
         text = "Вот что сейчас ждёт вас:\n" + todo_summary() + "\nВсе пункты — в разделе «Мои дела»."
     elif re.fullmatch(r"(помощь|help|что ты умеешь\??|\?)", message, re.I):
         text = HELP
     else:
         hist = [{"role": "assistant" if m["role"] == "ai" else "user", "content": m["text"]}
                 for m in db.chat_history(12)]
+        laws = skills.select_for_chat([m["content"] for m in hist if m["role"] == "user"])
         try:
-            text = llm.chat(hist, todo_summary())
+            text = llm.chat(hist, todo_summary(), skills.prompt(laws))
+            if laws:
+                text += "\n\n" + skills.footer(laws)
         except llm.AIError as e:
-            text = f"ИИ сейчас недоступен ({e}).\n\n{HELP}"
+            if laws:  # справочник лежит в программе и работает без ИИ
+                text = (f"ИИ сейчас недоступен ({e}). Вот что есть в справочнике по законам:\n\n"
+                        f"{laws[0]['text'].removeprefix('## ')}\n\n{skills.footer(laws[:1])}")
+            else:
+                text = f"ИИ сейчас недоступен ({e}).\n\n{HELP}"
     db.chat_add("ai", text, "ИИ", doc_id)
     return {"text": text, "doc_id": doc_id}
