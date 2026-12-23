@@ -87,17 +87,43 @@ def _png(img) -> bytes:
 
 
 def _rows(words: list[tuple]) -> str:
-    """Собирает строки по высоте на странице: так ячейки одной строки таблицы остаются вместе."""
+    """words: (середина по высоте, левый край, высота, правый край, текст).
+
+    Собирает строки по высоте на странице: так ячейки одной строки таблицы остаются вместе.
+    Большой промежуток — граница ячейки, там два пробела: иначе «25 900.00» склеится из двух чисел."""
     lines: list[dict] = []
-    for y, x, h, w in sorted(words):
+    for y, x, h, x2, w in sorted(words):
         for line in lines[-6:]:
             if abs(line["y"] - y) <= max(8, 0.5 * min(h, line["h"])):
-                line["w"].append((x, w))
+                line["w"].append((x, x2, w))
                 line["y"] = 0.7 * line["y"] + 0.3 * y      # строка может идти с лёгким наклоном
                 break
         else:
-            lines.append({"y": y, "h": h, "w": [(x, w)]})
-    return "\n".join(" ".join(w for _, w in sorted(line["w"])) for line in lines)
+            lines.append({"y": y, "h": h, "w": [(x, x2, w)]})
+
+    def join(line) -> str:
+        out, prev = "", None
+        for x, x2, w in sorted(line["w"]):
+            out += ("" if prev is None else "  " if x - prev > 0.9 * line["h"] else " ") + w
+            prev = x2
+        return out
+    return "\n".join(join(line) for line in lines)
+
+
+def digital_text(pdf, index: int) -> str:
+    """Текст страницы PDF строками, как их видит человек. Обычное извлечение рвёт таблицы по ячейкам."""
+    with _pdf_lock:
+        page = pdf[index]
+        tp = page.get_textpage()
+        words = []
+        for i in range(tp.count_rects()):
+            left, bottom, right, top = tp.get_rect(i)
+            t = " ".join(tp.get_text_bounded(left, bottom, right, top).split())
+            if t:
+                words.append((-(top + bottom) / 2, left, top - bottom, right, t))
+        tp.close()
+        page.close()
+    return _rows(words)
 
 
 def _read(img) -> tuple[str, float]:
@@ -112,7 +138,7 @@ def _read(img) -> tuple[str, float]:
             continue
         if not word or conf < 0:
             continue
-        words.append((int(r["top"]) + int(r["height"]) / 2, int(r["left"]), int(r["height"]), word))
+        words.append((int(r["top"]) + int(r["height"]) / 2, int(r["left"]), int(r["height"]), int(r["left"]) + int(r["width"]), word))
         total += conf * len(word)
         weight += len(word)
     return _rows(words), (total / weight if weight else 0.0)

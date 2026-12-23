@@ -24,8 +24,7 @@ def bins(text: str) -> list[dict]:
     """Все БИН/ИИН с верным контрольным разрядом: [{value, role}], role — seller / buyer / ''."""
     out, seen, role = [], set(), ""
     for line in text.splitlines():
-        spots = sorted([(m.start(), "seller") for m in _SELLER.finditer(line)]
-                       + [(m.start(), "buyer") for m in _BUYER.finditer(line)])
+        spots = _spots(line)
         # БИН не бывает частью счёта KZ… и телефона, поэтому границы обязательны
         for m in re.finditer(r"(?<![\w])[\dОOоoЗзIl|Бб](?:[ ]?[\dОOоoЗзIl|Бб]){11}(?![\w])", line):
             raw = m[0]
@@ -43,15 +42,37 @@ def bins(text: str) -> list[dict]:
 
 
 def iiks(text: str) -> list[str]:
-    out = []
-    for m in re.finditer(r"[KК][ZzЗ27](?:[ ]?[0-9A-ZА-Яa-zа-я]){18}", text):
-        s = re.sub(r"\s", "", m[0]).translate(_LAT).upper()
-        head = "KZ" + s[2:7].translate(_DIGIT_FIX)   # контрольные цифры и код банка — всегда цифры
-        for cand in (head + s[7:], head + s[7:].translate(_DIGIT_FIX)):
-            if kz.check_iik(cand):
-                if cand not in out:
-                    out.append(cand)
-                break
+    return [x["value"] for x in accounts(text)]
+
+
+def _spots(line: str) -> list[tuple]:
+    return sorted([(m.start(), "seller") for m in _SELLER.finditer(line)] + [(m.start(), "buyer") for m in _BUYER.finditer(line)])
+
+
+def _iik(raw: str) -> str:
+    """ИИК с верными контрольными цифрами или ''. Чинит только известные ошибки чтения."""
+    s = re.sub(r"\s", "", raw).translate(_LAT).upper()
+    head = "KZ" + s[2:7].translate(_DIGIT_FIX)   # контрольные цифры и код банка — всегда цифры
+    tail = s[7:]
+    cands = [head + tail, head + tail.translate(_DIGIT_FIX), head + re.sub(r"^K[72З3]T", "KZT", tail)]
+    if head[4:] == "722":       # у Kaspi после кода банка стоит буква S или C
+        cands += [head + "S" + tail[1:].translate(_DIGIT_FIX), head + "C" + tail[1:].translate(_DIGIT_FIX)]
+    return next((c for c in cands if kz.check_iik(c)), "")
+
+
+def accounts(text: str) -> list[dict]:
+    """ИИК и чьи они: [{value, role}]."""
+    out, role = [], ""
+    for line in text.splitlines():
+        spots = _spots(line)
+        for m in re.finditer(r"[KК][ZzЗ27](?:[ ]?[0-9A-ZА-Яa-zа-я]){18}", line):
+            v = _iik(m[0])
+            before = [r for pos, r in spots if pos < m.start()]
+            r = before[-1] if before else role
+            if v and v not in [x["value"] for x in out]:
+                out.append({"value": v, "role": r})
+        if spots:
+            role = spots[-1][1]
     return out
 
 
@@ -150,8 +171,11 @@ def extract(text: str, title_line: str = "") -> dict:
     if not (h["number"] and h["date"]):
         t = table_header(text)
         h = {k: h[k] or t[k] for k in h}
-    return {"bins": bins(text), "iiks": iiks(text), "biks": biks(text), "number": h["number"], "date": h["date"],
-            "dates": dates(text), "total": total(text), "total_words": total_words(text), "amounts": amounts(text)}
+    acc, tot, words = accounts(text), total(text), total_words(text)
+    if words and tot != words and words in amounts(text):    # число прописью есть и цифрами: это и есть итог
+        tot = words
+    return {"bins": bins(text), "iiks": [a["value"] for a in acc], "iik_role": {a["value"]: a["role"] for a in acc}, "biks": biks(text), "number": h["number"], "date": h["date"],
+            "dates": dates(text), "total": tot, "total_words": words, "amounts": amounts(text)}
 
 
 _SAME = str.maketrans("АВЕКМНРСТХУЗОІO", "ABEKMHPCTXY30I0")

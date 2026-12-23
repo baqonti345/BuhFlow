@@ -83,21 +83,20 @@ def _ocr_images(p: Path):
 def _pdf(p: Path) -> tuple[str, list[bytes]]:
     from pypdf import PdfReader
 
-    reader = PdfReader(str(p))
-    pages = reader.pages
+    from . import ocr
+
+    pages = PdfReader(str(p)).pages
+    pdf = ocr.open_pdf(p)
     texts = []
-    for page in pages:
+    for i in range(len(pages)):
         try:
-            texts.append(page.extract_text() or "")
+            texts.append(ocr.digital_text(pdf, i))
         except Exception:
             texts.append("")
     text = "\n\n".join(t.strip() for t in texts if t.strip())
     if len(text) >= MIN_TEXT * len(pages):
         return text, []
     # скан: рендерим страницы в картинки
-    from . import ocr
-
-    pdf = ocr.open_pdf(p)
     images = [_pil_png(ocr.render(pdf, i, 150)) for i in range(min(len(pdf), MAX_PAGES))]   # 150 dpi хватает для мелкого шрифта
     return text, images
 

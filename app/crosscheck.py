@@ -55,9 +55,13 @@ def _judge(path: str, data: dict, src: dict, text: str) -> tuple[str, list[str],
         rest = [v for v, role in found.items() if v != other and role in ("", side)]
         return (CONFLICT, [], rest[0]) if len(rest) == 1 else (DOUBT, [], None)
     if path.endswith(".iik"):
-        if value in src["iiks"]:
+        # чужой счёт в поле поставщика: счёт покупателя или наш собственный
+        our = kz.normalize_iik(db.get_setting("company").get("iik") or "")
+        we_sell = data["seller"]["bin"] == kz.digits(db.get_setting("company").get("bin"))
+        rest = [x for x in src["iiks"] if src["iik_role"].get(x) != "buyer" and (we_sell or x != our)]
+        if value in rest:
             return OK, ["алгоритм"], None
-        return (CONFLICT, [], src["iiks"][0]) if len(src["iiks"]) == 1 else (DOUBT, [], None)
+        return (CONFLICT, [], rest[0]) if len(rest) == 1 else (DOUBT, [], None)
     if path.endswith(".bik"):
         by_iik = kz.bik_by_iik(data[side]["iik"]) if kz.check_iik(data[side]["iik"]) else ""
         if value and value == by_iik:

@@ -11,12 +11,13 @@ from app import batch, crosscheck, db, fields, kz, learn, llm, registry, worker
 
 
 IIK = make_iik("601", "KZT5004100100")
+OUR_IIK = make_iik("601", "KZT5004100555")
 
 
 @pytest.fixture(autouse=True)
 def clean():
     login()
-    client.put("/api/settings/company", json={"name": "ТОО «Наша»", "bin": OUR_BIN, "iik": IIK, "bik": "HSBKKZKX"})
+    client.put("/api/settings/company", json={"name": "ТОО «Наша»", "bin": OUR_BIN, "iik": OUR_IIK, "bik": "HSBKKZKX"})
     client.put("/api/settings/onec", json={"enabled": False})
     yield
     llm.set_mock(None)
@@ -173,3 +174,44 @@ def test_export_training(tmp_path):
     n = export_training.main(tmp_path)
     rows = [json.loads(x) for x in (tmp_path / "dataset.jsonl").read_text(encoding="utf-8").splitlines()]
     assert n == len(rows) >= 1 and rows[0]["images"] is not None
+
+
+def test_buyer_account_is_not_supplier_account():
+    """ИИ записал поставщику наш счёт: зелёным такой документ быть не может."""
+    t, d = invoice("4001", total=16000)
+    t[3] += f", ИИК {OUR_IIK}"
+    d["seller"]["iik"] = OUR_IIK
+    doc = send([t], {"4001": d})[0]
+    assert doc["light"] != "green" and doc["checks"]["fields"]["seller.iik"]["alt"] == IIK
+
+
+def test_iik_misread_by_ocr():
+    # так Tesseract прочитал настоящие ИИК на тестовых счетах
+    assert fields.iiks("ИИК К7187225000012345678") == ["KZ18722S000012345678"]
+    assert fields.iiks("К789601К7Т2233445566") == ["KZ89601KZT2233445566"]
+    assert fields.iiks("К789601К7Т2233445567") == []
+
+
+def test_total_in_words_wins_over_vat_cell():
+    assert fields.extract("Итого\n60 000.00\nв том числе НДС 16%\n8 275.86\nВсего на сумму: Шестьдесят тысяч тенге 00 тиын")["total"] == 60000
+
+
+def test_digital_table_rows_stay_together(tmp_path):
+    from io import BytesIO
+
+    from reportlab.pdfgen import canvas
+
+    from app import invoice_pdf, ocr
+    invoice_pdf._register()
+    buf = BytesIO()
+    c = canvas.Canvas(buf)
+    c.setFont("DV", 10)
+    for x, words in ((40, ["Номер документа", "АВР-45"]), (300, ["Дата составления", "30.11.2026"])):     # по столбцам
+        for i, w in enumerate(words):
+            c.drawString(x, 800 - i * 20, w)
+    c.save()
+    f = tmp_path / "t.pdf"
+    f.write_bytes(buf.getvalue())
+    text = ocr.digital_text(ocr.open_pdf(f), 0)
+    assert text.splitlines()[1] == "АВР-45  30.11.2026"
+    assert fields.table_header(text) == {"number": "АВР-45", "date": "2026-11-30"}

@@ -114,7 +114,7 @@ def _read_pdf(path: Path, progress) -> list[dict]:
 
     def one(i: int) -> dict:
         try:
-            text = (reader.pages[i].extract_text() or "").strip()
+            text = ocr.digital_text(pdf, i).strip()
         except Exception:
             text = ""
         if len(text) >= MIN_TEXT:
