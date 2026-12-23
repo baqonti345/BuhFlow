@@ -1,6 +1,7 @@
-"""Веб-интерфейс и API ИИ-бухгалтера."""
+"""Веб-интерфейс и API BuhFlow."""
 import asyncio
 import json
+import shutil
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -13,10 +14,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import assistant, bridge, config, ct_logic, ct_web, db, extract, invoice_pdf, llm, mail, onec, pipeline, validate, worker
-from .schema import INCOMING, KINDS, STATUSES, WITH_DUE, WITH_TURNOVER, normalize
+from . import assistant, batch, bridge, config, crosscheck, ct_logic, ct_web, db, extract, invoice_pdf, learn, llm, mail, ocr, onec, pipeline, registry, validate, worker
+from .schema import FIELD_NAMES, INCOMING, KINDS, STATUSES, WITH_DUE, WITH_TURNOVER, normalize
 
-SECRET_FIELDS = {("mail", "imap_password"), ("mail", "smtp_password"), ("onec", "password"), ("ai", "api_key")}
+SECRET_FIELDS = {("mail", "imap_password"), ("mail", "smtp_password"), ("onec", "password"), ("ai", "api_key"),
+                 ("registry", "egov_key"), ("registry", "kgd_token")}
+SECTIONS = ("company", "ai", "mail", "onec", "rules", "registry", "modules")
 MASK = "••••••"
 
 
@@ -30,7 +33,7 @@ async def lifespan(app: FastAPI):
     worker.stop()
 
 
-app = FastAPI(title="ИИ-бухгалтер", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="BuhFlow", lifespan=lifespan, docs_url=None, redoc_url=None)
 app.add_middleware(SessionMiddleware, secret_key=config.secret_key(), session_cookie="buh_session",
                    max_age=60 * 60 * 12, same_site="lax")
 app.mount("/static", StaticFiles(directory=config.STATIC_DIR), name="static")
@@ -103,7 +106,8 @@ def logout(request: Request):
 
 @app.get("/api/me")
 def me(u: dict = Depends(user)):
-    return {**u, "roles": ct_web.ROLES, "kinds": KINDS, "incoming": INCOMING, "with_turnover": WITH_TURNOVER, "with_due": WITH_DUE, "statuses": STATUSES, "worker": worker.state,
+    return {**u, "roles": ct_web.ROLES, "kinds": KINDS, "incoming": INCOMING, "with_turnover": WITH_TURNOVER, "with_due": WITH_DUE, "statuses": STATUSES, "ai_name": config.AI_NAME,
+            "modules": db.get_setting("modules"), "worker": worker.state, "registry_on": registry.enabled(),
             "onec_enabled": db.get_setting("onec").get("enabled"),
             "company_set": bool(db.get_setting("company").get("bin"))}
 
@@ -111,8 +115,9 @@ def me(u: dict = Depends(user)):
 # ---------- документы ----------
 
 @app.get("/api/documents")
-def documents(status: str = "", kind: str = "", q: str = "", _: dict = Depends(acc_user)):
-    return db.list_documents(status=status, kind=kind, q=q)
+def documents(status: str = "", kind: str = "", q: str = "", light: str = "", batch: int = 0,
+              _: dict = Depends(acc_user)):
+    return db.list_documents(status=status, kind=kind, q=q, light=light, batch_id=batch, limit=1000 if batch else 300)
 
 
 @app.get("/api/counts")
@@ -141,6 +146,56 @@ async def upload(files: list[UploadFile] = File(...), u: dict = Depends(acc_user
         db.log(doc_id, "Загружен файл", f.filename or "", who(u))
         ids.append(doc_id)
     return {"ids": ids}
+
+
+MAX_BATCH_FILE = 500 * 1024 * 1024
+
+
+@app.post("/api/batches")
+def batch_upload(files: list[UploadFile] = File(...), name: str = Form(""), u: dict = Depends(acc_user)):
+    """Папка сканов или большой PDF: алгоритм разделит на документы, дальше распознавание и светофор."""
+    saved, skipped = [], []
+    for f in files:
+        fname = (f.filename or "file").replace("\\", "/").rsplit("/", 1)[-1]
+        if Path(fname).suffix.lower() not in extract.SUPPORTED:
+            skipped.append(fname)       # в папке бывают Thumbs.db и прочее
+            continue
+        if (f.size or 0) > MAX_BATCH_FILE:
+            raise db.UserError(f"Файл «{fname}» больше 500 МБ — разделите его")
+        path = mail.save_file(b"", fname)
+        with open(path, "wb") as out:
+            shutil.copyfileobj(f.file, out)
+        saved.append({"name": fname, "path": str(path)})
+    if not saved:
+        raise db.UserError("Подходящих файлов нет. Нужны PDF, фото, Excel или Word")
+    bid = batch.add(saved, who(u), name)
+    db.log(None, "Загружена пачка", f"Файлов: {len(saved)}" + (f", пропущено: {', '.join(skipped[:10])}" if skipped else ""), who(u))
+    return {"id": bid, "files": len(saved), "skipped": skipped}
+
+
+@app.get("/api/batches")
+def batches(_: dict = Depends(acc_user)):
+    return {"items": db.list_batches(), "ai_wait": worker.state["ai_wait"]}
+
+
+@app.get("/api/learning")
+def learning(_: dict = Depends(acc_user)):
+    return learn.stats()
+
+
+@app.post("/api/documents/{doc_id}/registry")
+def check_registry(doc_id: int, u: dict = Depends(acc_user)):
+    """Проверить контрагента в госреестре заново."""
+    doc = db.get_document(doc_id)
+    if not doc or not doc["data"]:
+        raise HTTPException(404, "Документ не найден")
+    if not registry.enabled():
+        raise db.UserError("Госреестры не подключены (Настройки → Госреестры)")
+    r = registry.lookup(crosscheck.registry_party(doc["kind"], doc["data"]), force=True)
+    if doc["status"] not in LOCKED:
+        pipeline.evaluate(doc_id, doc["kind"], doc["data"])
+    db.log(doc_id, "Проверка в госреестре", r.get("status") or r["state"], who(u))
+    return _full(doc_id)
 
 
 class DocIn(BaseModel):
@@ -176,6 +231,8 @@ def _full(doc_id: int) -> dict:
     if not doc:
         raise HTTPException(404, "Документ не найден")
     doc.pop("ai_raw", None)
+    doc.pop("ocr", None)
+    doc["registry"] = registry.cached(crosscheck.registry_party(doc["kind"], doc["data"])) if doc["data"] else None
     doc["missing"] = validate.missing_fields(doc["kind"], doc["data"]) if doc["data"] else []
     doc["events"] = db.events(doc_id, 100)
     doc["has_file"] = bool(doc.get("file_path")) and Path(doc["file_path"]).exists()
@@ -213,6 +270,7 @@ def save(doc_id: int, body: DocIn, u: dict = Depends(acc_user)):
         pipeline.recalc(data)
     status = "review" if doc["status"] in ("error", "clarify", "new", "approved", "rejected") else doc["status"]
     db.update_document(doc_id, status=status, error="")
+    pipeline.ask_registry(kind, data)
     pipeline.evaluate(doc_id, kind, data)
     db.log(doc_id, "Изменён", "Правка полей", who(u))
     return _full(doc_id)
@@ -240,7 +298,9 @@ def approve(doc_id: int, u: dict = Depends(acc_user)):
     if validate.has_errors(issues):
         raise db.UserError("Сначала исправьте ошибки (отмечены красным)")
     db.update_document(doc_id, status="approved", approved_by=who(u))
-    db.log(doc_id, "Одобрен", "", who(u))
+    fixes = learn.record(db.get_document(doc_id), who(u))
+    db.log(doc_id, "Одобрен", "Исправлено человеком: " + ", ".join(FIELD_NAMES.get(f["field"], f["field"]) for f in fixes)
+           if fixes else "", who(u))
     if db.get_setting("onec").get("enabled"):
         worker.send_to_1c(db.get_document(doc_id), who(u))
     return _full(doc_id)
@@ -434,7 +494,7 @@ def export(status: str = "approved,sent,posted", _: dict = Depends(acc_user)):
 
 @app.get("/api/settings")
 def settings(_: dict = Depends(admin)):
-    out = {k: db.get_setting(k) for k in ("company", "ai", "mail", "onec", "rules")}
+    out = {k: db.get_setting(k) for k in SECTIONS}
     for sec, key in SECRET_FIELDS:
         if out[sec].get(key):
             out[sec][key] = MASK
@@ -444,7 +504,7 @@ def settings(_: dict = Depends(admin)):
 
 @app.put("/api/settings/{key}")
 def set_settings(key: str, value: dict, u: dict = Depends(admin)):
-    if key not in ("company", "ai", "mail", "onec", "rules"):
+    if key not in SECTIONS:
         raise HTTPException(404)
     old = db.get_setting(key)
     for sec, field in SECRET_FIELDS:
@@ -502,6 +562,11 @@ def test(what: str, _: dict = Depends(admin)):
         return mail.test_connection()
     if what == "onec":
         return onec.test_connection()
+    if what == "ocr":
+        ocr.reset_cache()
+        return ocr.status()
+    if what == "registry":
+        return registry.test(db.get_setting("company").get("bin"))
     if what == "mapping":
         return {"ok": True, "notes": onec.check_mapping()}
     raise HTTPException(404)
@@ -605,7 +670,7 @@ def api_status(doc_id: int, _: str = Depends(api_auth)):
     doc = db.get_document(doc_id)
     if not doc:
         raise HTTPException(404)
-    return {"id": doc_id, "status": doc["status"], "status_name": STATUSES.get(doc["status"]),
+    return {"id": doc_id, "status": doc["status"], "light": doc["light"], "status_name": STATUSES.get(doc["status"]),
             "kind": doc["kind"], "data": doc["data"], "issues": doc["issues"], "onec": doc["onec"]}
 
 

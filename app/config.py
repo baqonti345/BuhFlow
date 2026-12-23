@@ -27,6 +27,9 @@ def _load_env(path: Path) -> None:
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
+# Имя ИИ-помощника в интерфейсе, журнале и подсказках. Меняется только здесь.
+AI_NAME = "Oper AI"
+
 BASE_DIR = base_dir()
 _load_env(BASE_DIR / ".env")
 
@@ -45,6 +48,7 @@ WORKER = os.environ.get("BUH_WORKER", "1") == "1"
 
 STATIC_DIR = resource_dir() / "app" / "static"
 FONTS_DIR = STATIC_DIR / "fonts"
+SKILLS_DIR = resource_dir() / "app" / "skills"
 DEFAULT_MAPPING = resource_dir() / "app" / "mapping_default.json"
 
 

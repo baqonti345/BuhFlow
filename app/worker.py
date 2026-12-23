@@ -3,11 +3,11 @@ import threading
 import time
 import traceback
 
-from . import db, mail, onec, pipeline
+from . import batch, db, llm, mail, onec, pipeline
 
 _stop = threading.Event()
 _last = {"mail": 0.0, "sync": 0.0}
-state = {"running": False, "last_error": "", "last_mail": "", "last_sync": ""}
+state = {"running": False, "last_error": "", "last_mail": "", "last_sync": "", "ai_wait": ""}
 
 
 _send_lock = threading.Lock()
@@ -37,17 +37,33 @@ def _send(doc: dict, who: str) -> dict:
     return db.get_document(doc["id"])
 
 
+_ai_pause = [0.0]
+AI_PAUSE = 30       # секунд ждём, если ИИ не отвечает
+
+
 def tick() -> None:
+    # 0. пачки сканов: алгоритм делит их на документы
+    b = db.take_batch()
+    if b:
+        batch.process(b)
+
     # 1. распознавание
-    for _ in range(5):
-        doc = db.take_next("new")
-        if not doc:
-            break
-        pipeline.process(doc)
+    if time.time() >= _ai_pause[0]:
+        state["ai_wait"] = ""
+        for _ in range(5):
+            doc = db.take_next("new")
+            if not doc:
+                break
+            try:
+                pipeline.process(doc)
+            except llm.AIUnavailable as e:
+                state["ai_wait"] = str(e)
+                _ai_pause[0] = time.time() + AI_PAUSE
+                break
 
     # 2. почта
     mcfg = db.get_setting("mail")
-    if mcfg.get("enabled") and time.time() - _last["mail"] > 60 * float(mcfg.get("poll_minutes") or 2):
+    if mcfg.get("enabled") and db.get_setting("modules")["mail"] and time.time() - _last["mail"] > 60 * float(mcfg.get("poll_minutes") or 2):
         _last["mail"] = time.time()
         try:
             n = mail.poll()
@@ -89,6 +105,7 @@ def _loop() -> None:
 
 
 def start() -> None:
+    db.requeue_interrupted()
     threading.Thread(target=_loop, daemon=True, name="buh-worker").start()
 
 

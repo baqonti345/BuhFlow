@@ -1,7 +1,7 @@
 """Обработка документа: файл → текст/картинки → ИИ → нормализация → вид → проверки → статус."""
 from datetime import date, timedelta
 
-from . import db, extract, kz, llm, validate
+from . import config, crosscheck, db, extract, fields, kz, learn, llm, registry, validate
 from .schema import INCOMING, OUTGOING, normalize
 
 
@@ -104,24 +104,51 @@ def fill_from_catalog(kind: str, data: dict) -> list[str]:
     return notes
 
 
-def evaluate(doc_id: int, kind: str, data: dict) -> list[dict]:
+def evaluate(doc_id: int, kind: str, data: dict, meta: dict | None = None, checked: dict | None = None) -> list[dict]:
+    """Проверки и цвет светофора. meta и checked приходят из распознавания; при правке берутся сохранённые."""
     issues = validate.check(doc_id, kind, data)
-    db.update_document(doc_id, kind=kind, data=data, issues=issues)
+    old = (db.get_document(doc_id) or {}).get("checks") or {}
+    meta = old.get("meta") or {} if meta is None else meta
+    # machine — ответ программы до правок: по нему learn.py видит, что исправил человек
+    machine = old.get("machine") if checked is None else {"kind": kind, "data": data}
+    checked = old.get("fields") or {} if checked is None else checked
+    lt = crosscheck.light(kind, data, issues, checked, meta)
+    db.update_document(doc_id, kind=kind, data=data, issues=issues, light=lt["color"],
+                       checks={"reasons": lt["reasons"], "fields": checked, "meta": meta, "machine": machine})
     return issues
+
+
+def ask_registry(kind: str, data: dict) -> dict:
+    """Запрос в госреестр по контрагенту. Ответ сохраняется, проверки берут его из базы."""
+    return registry.lookup(crosscheck.registry_party(kind, data)) if kind in INCOMING + OUTGOING else {"state": "off"}
 
 
 def process(doc: dict) -> None:
     """Распознаёт документ и ставит в очередь на проверку (или уточнение)."""
     doc_id = doc["id"]
     try:
-        text, images = doc.get("text") or "", []
+        text = doc.get("text") or ""
+        src = {"text": text, "images": [], "digital": True, "conf": 100, "notes": [], "doc_type": "", "title_line": ""}
         if doc.get("file_path"):
-            text, images = extract.extract(doc["file_path"])
+            src = extract.read(doc["file_path"], doc.get("ocr") or None)
+            text = src["text"]
             db.update_document(doc_id, text=text)
-        if not text.strip() and not images and not doc.get("extra_text"):
+        if not text.strip() and not src["images"] and not doc.get("extra_text"):
             raise llm.AIError("В документе нет текста и изображений")
-        raw_data, raw = llm.recognize(text, images, doc.get("extra_text") or "")
+        # чему научили правки бухгалтера в документах этого контрагента
+        hint = learn.hint([b["value"] for b in fields.bins(text)], db.get_setting("company").get("bin"))
+        raw_data, raw = llm.recognize(text, src["images"], doc.get("extra_text") or "", src["doc_type"], hint)
         data = fix_sides(normalize(raw_data))
+        # сверка с алгоритмом — только когда есть сам документ, а не письмо с просьбой
+        checked = {}
+        if doc.get("file_path") and data["doc_type"] not in ("request", "other"):
+            checked, fixed = crosscheck.verify(detect_kind(data), data, text, src["images"], src["title_line"])
+            for note in fixed:
+                db.log(doc_id, "Исправлено сверкой", note)
+        before = data["seller"]["bin"]
+        data = fix_sides(data)          # БИН мог исправиться при сверке
+        if data["seller"]["bin"] != before and "seller.bin" in checked:
+            checked["seller.bin"], checked["buyer.bin"] = checked["buyer.bin"], checked["seller.bin"]
         for note in data.pop("_notes", []):
             db.log(doc_id, "Исправлено", note)
         # данные, которые человек уже поправил, не затираем
@@ -134,13 +161,29 @@ def process(doc: dict) -> None:
             for note in fill_from_catalog(kind, data):
                 db.log(doc_id, "Дополнено из 1С", note)
         db.update_document(doc_id, ai_raw=raw[:20000], error="")
-        issues = evaluate(doc_id, kind, data)
+        reg = ask_registry(kind, data)
+        if reg["state"] != "off":
+            db.log(doc_id, "Госреестр", " · ".join(x for x in (reg.get("source"), reg.get("name"), reg.get("status"),
+                                                               reg.get("error")) if x) or reg["state"])
+        meta = {k: src[k] for k in ("digital", "conf", "notes")}
+        if src["doc_type"] and data["doc_type"] and src["doc_type"] != data["doc_type"]:
+            meta["notes"] = meta["notes"] + [f"Вид документа: алгоритм и {config.AI_NAME} разошлись, проверьте"]
+        issues = evaluate(doc_id, kind, data, meta, checked)
         missing = validate.missing_fields(kind, data)
-        db.log(doc_id, "Распознан ИИ", f"Вид: {kind}; замечаний: {len(issues)}")
+        db.log(doc_id, f"Распознан: {config.AI_NAME}", f"Вид: {kind}; замечаний: {len(issues)}")
         after_recognition(doc_id, kind, data, issues, missing)
+    except llm.AIUnavailable as e:
+        if doc.get("batch_id"):      # документ не виноват: вернётся в очередь, когда ИИ ответит
+            db.update_document(doc_id, status="new")
+            raise
+        _failed(doc_id, e)
     except Exception as e:  # ошибка одного документа не должна останавливать очередь
-        db.update_document(doc_id, status="error", error=str(e)[:1000])
-        db.log(doc_id, "Ошибка распознавания", str(e))
+        _failed(doc_id, e)
+
+
+def _failed(doc_id: int, e: Exception) -> None:
+    db.update_document(doc_id, status="error", error=str(e)[:1000], light="red")
+    db.log(doc_id, "Ошибка распознавания", str(e))
 
 
 def after_recognition(doc_id, kind, data, issues, missing) -> None:
@@ -156,10 +199,10 @@ def after_recognition(doc_id, kind, data, issues, missing) -> None:
             return
         except Exception as e:
             db.log(doc_id, "Не удалось отправить уточнение", str(e))
-    rules = db.get_setting("rules")
-    if rules.get("auto_approve") and not validate.has_errors(issues):
-        db.update_document(doc_id, status="approved")
-        db.log(doc_id, "Одобрен автоматически", "Ошибок проверки нет")
+    # счета клиентам формируем мы сами — их всегда смотрит человек
+    if db.get_setting("rules").get("auto_green") and doc["light"] == "green" and kind != "invoice_out":
+        db.update_document(doc_id, status="approved", approved_by="светофор")
+        db.log(doc_id, "Одобрен светофором", "Зелёный: все главные поля подтверждены")
         return
     db.update_document(doc_id, status="review")
 

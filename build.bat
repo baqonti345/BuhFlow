@@ -9,6 +9,7 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean --onedir --name BuhFlow ^
   --icon NONE ^
   --add-data "app\static;app\static" ^
+  --add-data "app\skills;app\skills" ^
   --add-data "app\mapping_default.json;app" ^
   --collect-all pypdfium2 ^
   --collect-data docx ^

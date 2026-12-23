@@ -13,17 +13,18 @@
     <div class="logo">🧾 BuhFlow<small>ИИ-бухгалтер для 1С</small></div>
     <div data-roles="admin,operator">
       <div class="navh">Бухгалтерия</div>
+      <button data-v="scans">Сканы</button>
       <button data-v="queue" class="active">На проверку <span class="cnt hot" id="c-review"></span></button>
       <button data-v="todo">Мои дела <span class="cnt" id="c-todo"></span></button>
-      <button data-v="chat">💬 Чат с ИИ</button>
+      <button data-v="chat" data-mod="chat"><span>💬 Чат с <span class="ai-name">Oper AI</span></span></button>
       <button data-v="all">Все документы</button>
       <button data-v="clarify">Ждут уточнения <span class="cnt" id="c-clarify"></span></button>
       <button data-v="errors">Ошибки <span class="cnt" id="c-error"></span></button>
-      <button data-v="invoice">＋ Счёт клиенту</button>
+      <button data-v="invoice" data-mod="invoice_out">＋ Счёт клиенту</button>
       <button data-v="manual">＋ Документ вручную</button>
       <div class="sep"></div>
     </div>
-    <div data-roles="admin,sales,lawyer">
+    <div data-roles="admin,sales,lawyer" data-mod="contracts">
       <div class="navh">Договоры</div>
       <button data-v="ct-list">Договоры <span class="cnt hot" id="c-ct"></span></button>
       <button data-v="ct-new" data-roles="admin,sales">＋ Новый договор</button>
@@ -40,6 +41,7 @@
 <div class="modal-bg" id="modalBg"><div class="modal" id="modal"></div></div>
 <div id="toast"></div>
 <script src="/static/contracts.js"></script>
+<script src="/static/scans.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

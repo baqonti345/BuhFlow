@@ -77,8 +77,32 @@ CREATE TABLE IF NOT EXISTS catalog (            -- справочники, за�
     data  TEXT DEFAULT '{}',                    -- остальные реквизиты (JSON): счета, полное имя, услуга
     PRIMARY KEY (kind, key)
 );
+CREATE TABLE IF NOT EXISTS batches (            -- пачки сканов
+    id          INTEGER PRIMARY KEY,
+    name        TEXT DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'new',    -- new / splitting / done / error
+    files       TEXT DEFAULT '[]',              -- [{name, path}]
+    pages_total INTEGER DEFAULT 0,
+    pages_done  INTEGER DEFAULT 0,
+    error       TEXT DEFAULT '',
+    created_by  TEXT DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS registry (           -- ответы госреестров по БИН/ИИН
+    bin  TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    ts   TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_cat_bin ON catalog(kind, bin);
 """
+
+
+NEW_COLUMNS = {
+    "batch_id": "INTEGER",
+    "ocr": "TEXT DEFAULT '{}'",      # что прочитал алгоритм (JSON)
+    "light": "TEXT DEFAULT ''",      # green / yellow / red
+    "checks": "TEXT DEFAULT '{}'",   # из чего сложился цвет: причины и сверка полей (JSON)
+}
 
 
 # admin — всё; operator — бухгалтерия; sales и lawyer — модуль договоров
@@ -112,7 +136,14 @@ def init() -> str | None:
     """Создаёт таблицы и администратора. Возвращает сгенерированный пароль (если создан)."""
     with connect() as con:
         con.executescript(SCHEMA)
-    from . import ct_store  # модуль договоров: свои таблицы
+        have = {r["name"] for r in con.execute("PRAGMA table_info(documents)")}
+        for col, ddl in NEW_COLUMNS.items():    # базы прошлых версий
+            if col not in have:
+                con.execute(f"ALTER TABLE documents ADD COLUMN {col} {ddl}")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_doc_batch ON documents(batch_id)")
+    from . import ct_store, learn  # у договоров и обучения свои таблицы
+    with connect() as con:
+        con.executescript(learn.TABLE)
     ct_store.init()
     with connect() as con:
         if con.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
@@ -141,7 +172,12 @@ DEFAULT_SETTINGS = {
     "onec": {"enabled": False, "mode": "odata", "url": "", "user": "", "password": "", "organization_bin": "",
              "sync_minutes": 5},
     "rules": {"default_vat": 16, "knp_default": "710", "invoice_due_days": 5,
-              "invoice_prefix": "", "invoice_next": 1, "auto_approve": False},
+              "invoice_prefix": "", "invoice_next": 1, "auto_green": True},
+    # Проверка БИН/ИИН: реестр юрлиц eGov (ключ data.egov.kz) и сервисы КГД (X-Portal-Token)
+    "registry": {"egov_enabled": False, "egov_key": "", "kgd_enabled": False, "kgd_token": "",
+                 "kgd_url": "https://portal.kgd.gov.kz", "cache_days": 14},
+    # Разделы, которые пока выключены: код на месте, включаются в настройках
+    "modules": {"contracts": False, "chat": False, "mail": False, "invoice_out": False},
     "api_token": "",
 }
 
@@ -232,13 +268,13 @@ def delete_user(username: str) -> None:
 
 # ---------- документы ----------
 
-JSON_FIELDS = ("data", "issues", "onec")
+JSON_FIELDS = ("data", "issues", "onec", "ocr", "checks")
 
 
 def _row(row) -> dict:
     d = dict(row)
     for k in JSON_FIELDS:
-        d[k] = json.loads(d[k] or ("{}" if k == "data" else "[]"))
+        d[k] = json.loads(d[k] or ("[]" if k in ("issues", "onec") else "{}"))
     return d
 
 
@@ -272,7 +308,7 @@ def get_document(doc_id: int) -> dict | None:
     return _row(row) if row else None
 
 
-def list_documents(status: str = "", kind: str = "", q: str = "", limit: int = 300) -> list[dict]:
+def list_documents(status: str = "", kind: str = "", q: str = "", limit: int = 300, light: str = "", batch_id: int = 0) -> list[dict]:
     sql, args = "SELECT * FROM documents WHERE 1=1", []
     if status:
         sql += f" AND status IN ({','.join('?' * len(status.split(',')))})"
@@ -280,6 +316,12 @@ def list_documents(status: str = "", kind: str = "", q: str = "", limit: int = 3
     if kind:
         sql += " AND kind=?"
         args.append(kind)
+    if light:
+        sql += " AND light=?"
+        args.append(light)
+    if batch_id:
+        sql += " AND batch_id=?"
+        args.append(batch_id)
     if q:
         sql += " AND (data LIKE ? OR file_name LIKE ? OR sender LIKE ? OR subject LIKE ?)"
         args += [f"%{q}%"] * 4
@@ -292,6 +334,7 @@ def list_documents(status: str = "", kind: str = "", q: str = "", limit: int = 3
         d = _row(r)
         d.pop("text", None)
         d.pop("ai_raw", None)
+        d.pop("ocr", None)
         out.append(d)
     return out
 
@@ -312,6 +355,86 @@ def take_next(status: str) -> dict | None:
         con.execute("UPDATE documents SET status='processing', updated_at=? WHERE id=?",
                     (now(), row["id"]))
     return _row(row)
+
+
+def requeue_interrupted() -> None:
+    """После перезапуска: то, что обрабатывалось в момент остановки, возвращается в очередь."""
+    with connect() as con:
+        con.execute("UPDATE documents SET status='new' WHERE status='processing'")
+        con.execute("UPDATE batches SET status='new', pages_done=0 WHERE status='splitting'")
+
+
+# ---------- пачки ----------
+
+def create_batch(name: str, files: list[dict], who: str, pages: int) -> int:
+    with connect() as con:
+        return con.execute("INSERT INTO batches(name,files,pages_total,created_by,created_at) VALUES(?,?,?,?,?)",
+                           (name, json.dumps(files, ensure_ascii=False), pages, who, now())).lastrowid
+
+
+def update_batch(batch_id: int, **f) -> None:
+    with connect() as con:
+        con.execute(f"UPDATE batches SET {','.join(k + '=?' for k in f)} WHERE id=?", [*f.values(), batch_id])
+
+
+def take_batch() -> dict | None:
+    with connect() as con:
+        row = con.execute("SELECT * FROM batches WHERE status='new' ORDER BY id LIMIT 1").fetchone()
+        if not row:
+            return None
+        con.execute("UPDATE batches SET status='splitting' WHERE id=?", (row["id"],))
+    return {**dict(row), "files": json.loads(row["files"])}
+
+
+def finish_batch(batch_id: int, docs: list[dict], who: str, **f) -> None:
+    """Документы пачки и её готовность записываются вместе: либо всё, либо ничего."""
+    ts = now()
+    with connect() as con:
+        for d in docs:
+            con.execute("INSERT INTO documents(source,status,batch_id,file_name,file_path,ocr,error,light,"
+                        "created_by,created_at,updated_at) VALUES('upload',?,?,?,?,?,?,?,?,?,?)",
+                        (d.get("status", "new"), batch_id, d["file_name"], d["file_path"],
+                         json.dumps(d["ocr"] or {}, ensure_ascii=False), d.get("error", ""), d.get("light", ""),
+                         who, ts, ts))
+        f["status"] = "done"
+        con.execute(f"UPDATE batches SET {','.join(k + '=?' for k in f)} WHERE id=?", [*f.values(), batch_id])
+
+
+def list_batches(limit: int = 20) -> list[dict]:
+    with connect() as con:
+        out = []
+        for r in con.execute("SELECT * FROM batches ORDER BY id DESC LIMIT ?", (limit,)).fetchall():
+            b = dict(r)
+            b.pop("files")
+            b["docs"] = b["waiting"] = b["in_1c"] = 0
+            b["lights"] = {"green": 0, "yellow": 0, "red": 0}
+            for x in con.execute("SELECT status, light, COUNT(*) n FROM documents WHERE batch_id=? "
+                                 "GROUP BY status, light", (b["id"],)):
+                b["docs"] += x["n"]
+                if x["status"] in ("new", "processing"):
+                    b["waiting"] += x["n"]
+                elif x["light"] in b["lights"]:
+                    b["lights"][x["light"]] += x["n"]
+                if x["status"] in ("sent", "posted"):
+                    b["in_1c"] += x["n"]
+            out.append(b)
+    return out
+
+
+# ---------- ответы реестров ----------
+
+def registry_get(bin_: str, days: float) -> dict | None:
+    with connect() as con:
+        row = con.execute("SELECT data, ts FROM registry WHERE bin=?", (bin_,)).fetchone()
+    if not row or (datetime.now() - datetime.strptime(row["ts"], "%Y-%m-%d %H:%M:%S")).days >= days:
+        return None
+    return {**json.loads(row["data"]), "checked_at": row["ts"]}
+
+
+def registry_put(bin_: str, data: dict) -> None:
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO registry(bin,data,ts) VALUES(?,?,?)",
+                    (bin_, json.dumps(data, ensure_ascii=False), now()))
 
 
 def find_duplicates(doc_id: int, bin_: str, number: str, date: str, total: float) -> list[int]:
