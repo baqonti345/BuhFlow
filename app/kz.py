@@ -61,6 +61,33 @@ def money(x) -> Decimal:
     return Decimal(str(x or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+# ---------- банки ----------
+
+# Код банка (позиции 5–7 в ИИК) → БИК. Справочник БИК РК, Нацбанк, сверено 2026-12-22:
+# https://nationalbank.kz/ru/page/spravochnik-bik-rk-ps
+BANKS = {
+    "949": "ATYNKZKA", "913": "BKCHKZKA", "914": "BRKEKZKA", "722": "CASPKZKA", "766": "CEDUKZKA",
+    "832": "CITIKZKA", "907": "DVKAKZKA", "700": "EABRKZKA", "948": "EURIKZKA", "009": "GCVPKZ2A",
+    "972": "HCSKKZKA", "246": "HLALKZKZ", "601": "HSBKKZKX", "930": "ICBKKZKX", "550": "INEARUMM",
+    "886": "INLMKZKA", "965": "IRTYKZKA", "715": "KCCJKZKK", "856": "KCJBKZKX", "927": "KICEKZKX",
+    "821": "KINCKZKA", "070": "KKMFKZ2A", "719": "KMFBKZKK", "563": "KPSTKZKA", "551": "KSNVKZKA",
+    "885": "KZIBKZKA", "724": "MOKFKZKA", "125": "NBRKKZKX", "849": "NURSKZKX", "435": "SHBKKZKA",
+    "998": "TSESKZKA", "432": "VTBAKZKZ", "896": "ZAJSKZ22",
+}
+
+
+def bik_by_iik(iik) -> str:
+    """БИК банка по номеру счёта. Пусто, если код банка в справочнике не найден."""
+    s = normalize_iik(iik)
+    return BANKS.get(s[4:7], "") if iik_format_ok(s) else ""
+
+
+def is_legal_entity(bin_) -> bool:
+    """БИН юрлица или филиала: пятая цифра 4 или 5. У ИИН там дата рождения (0–3), 6 — ИП с БИН."""
+    d = digits(bin_)
+    return len(d) == 12 and d[4] in "45"
+
+
 # ---------- сумма прописью ----------
 
 _UNITS = {
@@ -134,3 +161,34 @@ def amount_in_words(amount, currency: str = "KZT") -> str:
     else:
         text = f"{number_words(whole)} {currency} {cents:02d}"
     return text[0].upper() + text[1:]
+
+
+_WORD_VALUES = {w: i for g in _UNITS.values() for i, w in enumerate(g) if w}
+_WORD_VALUES.update({w: 10 + i for i, w in enumerate(_TEENS)})
+_WORD_VALUES.update({w: i * 10 for i, w in enumerate(_TENS) if w})
+_WORD_VALUES.update({w: i * 100 for i, w in enumerate(_HUNDREDS) if w})
+_ORDER_VALUES = {f: 1000 ** i for i, (_, forms) in enumerate(_ORDERS) for f in forms if f}
+
+
+def words_to_amount(text: str) -> float | None:
+    """«Тридцать четыре тысячи тенге 00 тиын» → 34000.0. Незнакомое слово начинает счёт заново,
+    поэтому результат годится только для подтверждения суммы, но не для спора с ней."""
+    m = re.search(r"([а-яё\s]+?)\s*(?:тенге|тг)\b\.?\s*,?\s*(\d{2})?", (text or "").lower())
+    if not m:
+        return None
+    total = part = 0
+    seen = False
+    for w in m[1].split():
+        if w in _WORD_VALUES:
+            part += _WORD_VALUES[w]
+            seen = True
+        elif w in _ORDER_VALUES:
+            total += (part or 1) * _ORDER_VALUES[w]
+            part = 0
+            seen = True
+        elif w == "ноль":
+            seen = True
+        else:
+            total = part = 0
+            seen = False
+    return total + part + int(m[2] or 0) / 100 if seen else None

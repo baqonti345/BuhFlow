@@ -203,3 +203,14 @@ a.btn { text-decoration: none; color: inherit; display: inline-block; }
 .msg.me .bubble { background: var(--accent-soft); }
 .chat-form { display: flex; gap: 8px; align-items: flex-end; }
 .chat-form textarea { flex: 1; resize: vertical; }
+
+/* ---- сканы и светофор ---- */
+.batch { cursor: pointer; padding: 11px 14px; margin-bottom: 8px; border: 1px solid transparent; }
+.batch.on { border-color: var(--accent); }
+.batch-h { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; } .batch-h .grow { flex: 1; }
+.bar { height: 5px; background: var(--line); border-radius: 9px; margin-top: 7px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+#batches { max-height: 270px; overflow: auto; margin-bottom: 14px; }
+.light-green { background: var(--green-soft); } .light-yellow { background: var(--amber-soft); } .light-red { background: var(--red-soft); }
+table.checks { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+table.checks th, table.checks td { text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid rgba(0,0,0,.08); vertical-align: top; }

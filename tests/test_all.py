@@ -258,7 +258,9 @@ def test_mail_with_attachment_and_clarification(monkeypatch):
     monkeypatch.setattr(mail, "send", lambda to, subject, body, doc_id=None, in_reply_to="", attachments=None:
                         (sent.append((to, subject, body, in_reply_to)), db.remember_sent("<our1@nasha.kz>", doc_id))[1] or "<our1@nasha.kz>")
     db.set_setting("mail", {**db.get_setting("mail"), "auto_clarify": True})
-    pdf = invoice_pdf.build({**pipeline.recalc(_fake_data()), "number": "9", "date": "2026-03-07"}, db.get_setting("company"))
+    fake = pipeline.recalc(_fake_data())
+    fake["seller"]["iik"] = ""      # в самом документе ИИК нет, иначе его найдёт алгоритм
+    pdf = invoice_pdf.build({**fake, "number": "9", "date": "2026-03-07"}, db.get_setting("company"))
     ids = mail.handle_message(make_mail("Счёт на оплату", "Добрый день, во вложении счёт", ("Счет 9.pdf", pdf)))
     assert len(ids) == 1
     # ИИ не нашёл ИИК — должно уйти письмо-уточнение

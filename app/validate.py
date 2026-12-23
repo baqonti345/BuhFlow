@@ -4,7 +4,7 @@
 считает программа. Ошибки (error) не дают отправить документ в 1С,
 предупреждения (warning) — повод присмотреться.
 """
-from . import db, kz
+from . import db, kz, registry
 from .schema import FIELD_NAMES, INCOMING, OUTGOING, REQUIRED, get_path
 
 
@@ -47,6 +47,10 @@ def check(doc_id: int, kind: str, data: dict) -> list[dict]:
             issues.append(_issue(level, f"{side}.iik", text))
         if p.get("bik") and not kz.check_bik(p["bik"]):
             issues.append(_issue("warning", f"{side}.bik", f"БИК {title} «{p['bik']}» нестандартный (ожидается 8 символов, например HSBKKZKX)"))
+        by_iik = kz.bik_by_iik(p.get("iik")) if kz.check_iik(p.get("iik")) else ""
+        if by_iik and p.get("bik") and kz.check_bik(p["bik"]) and p["bik"] != by_iik:
+            issues.append(_issue("warning", f"{side}.bik", f"БИК {title} {p['bik']} не от того банка, что в ИИК: "
+                                                           f"по счёту должен быть {by_iik}"))
         if p.get("kbe") and not kz.check_kbe(p["kbe"]):
             issues.append(_issue("warning", f"{side}.kbe", f"КБе {title} «{p['kbe']}» нестандартный (две цифры, например 17)"))
 
@@ -97,6 +101,11 @@ def check(doc_id: int, kind: str, data: dict) -> list[dict]:
     # сверка с справочником контрагентов 1С (если он загружен)
     issues += _check_catalog(kind, data)
 
+    # ответ госреестра (сам запрос делается при распознавании и сохранении)
+    cp = "seller" if kind in INCOMING else "buyer" if kind in OUTGOING else None
+    if cp and (data.get(cp) or {}).get("bin"):
+        issues += registry.issues(cp, "поставщик" if cp == "seller" else "покупатель", data[cp], data)
+
     # дубли
     party = data["seller"]["bin"] if kind in INCOMING else data["buyer"]["bin"]
     dups = db.find_duplicates(doc_id, party, data.get("number", ""), data.get("date", ""), data.get("total", 0))
@@ -116,6 +125,8 @@ def _check_catalog(kind: str, data: dict) -> list[dict]:
     who = "поставщика" if side == "seller" else "покупателя"
     known = db.catalog_party(bin_)
     if not known:
+        if registry.enabled() and (registry.cached(bin_) or {}).get("state") == "ok":
+            return []       # новый контрагент, но реестр его подтвердил
         return [_issue("warning", f"{side}.bin",
                        f"Контрагента с БИН {bin_} нет в справочнике 1С — при отправке он будет создан. "
                        "Проверьте, что это новый контрагент")]

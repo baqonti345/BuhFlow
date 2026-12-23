@@ -39,7 +39,7 @@ function go(view, arg) {
   $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.v === navKey));
   const views = { queue: () => listView('review,approved', 'На проверку', true), all: () => listView('', 'Все документы', true),
     clarify: () => listView('clarify', 'Ждут уточнения'), errors: () => listView('error', 'Ошибки'),
-    doc: () => docView(arg), todo: todoView, chat: chatView, invoice: newInvoice, manual: newManual, log: logView, settings: settingsView };
+    doc: () => docView(arg), scans: scansView, todo: todoView, chat: chatView, invoice: newInvoice, manual: newManual, log: logView, settings: settingsView };
   Object.entries(window.CT_VIEWS || {}).forEach(([k, fn]) => (views[k] = () => fn(arg)));
   (views[view] || views.queue)();
   window.scrollTo(0, 0);
@@ -61,14 +61,14 @@ async function listView(status, title, withUpload = false) {
     <div class="top"><h1>${title}</h1><div class="grow"></div>
       <input class="in" id="q" placeholder="Поиск: номер, БИН, контрагент" style="max-width:280px">
       <a class="btn" href="/api/export.xlsx" title="Одобренные и отправленные документы для загрузки в 1С вручную">⬇ Excel для 1С</a>
-      <button class="btn" id="pollBtn">✉ Проверить почту</button>
+      ${ME.modules.mail ? '<button class="btn" id="pollBtn">✉ Проверить почту</button>' : ''}
     </div>
     ${!ME.company_set ? '<div class="banner">Укажите реквизиты вашей компании в <a href="#" id="toSettings">Настройках</a> — по БИН система понимает, где вы продавец, а где покупатель.</div>' : ''}
     ${withUpload ? `<label class="drop" id="drop"><input type="file" id="files" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp,.xlsx,.docx,.txt">
       📎 Перетащите сюда счета, счёт-фактуры или сканы (PDF, фото, Excel, Word) — или нажмите, чтобы выбрать</label>` : ''}
     <div id="list"></div>`;
   if ($('#toSettings')) $('#toSettings').onclick = (e) => { e.preventDefault(); go('settings'); };
-  $('#pollBtn').onclick = guard(async () => { const r = await api('/api/mail/poll', { method: 'POST' }); toast(`Писем обработано: ${r.messages}`); load(); });
+  if ($('#pollBtn')) $('#pollBtn').onclick = guard(async () => { const r = await api('/api/mail/poll', { method: 'POST' }); toast(`Писем обработано: ${r.messages}`); load(); });
   if (withUpload) bindUpload(load);
   let t; $('#q').oninput = () => { clearTimeout(t); t = setTimeout(load, 250); };
   async function load() {
@@ -88,7 +88,7 @@ function row(d) {
   const party = (ME.incoming || []).includes(d.kind) ? data.seller : data.buyer;
   const errs = (d.issues || []).filter((i) => i.level === 'error').length;
   return `<tr data-id="${d.id}"><td class="muted">${d.id}</td>
-    <td>${badge(d.status)}${errs && ['review', 'error'].includes(d.status) ? `<div class="small" style="color:var(--red)">ошибок: ${errs}</div>` : ''}</td>
+    <td>${lightDot(d)}${badge(d.status)}${errs && ['review', 'error'].includes(d.status) ? `<div class="small" style="color:var(--red)">ошибок: ${errs}</div>` : ''}</td>
     <td>${esc(ME.kinds[d.kind] || '')}</td>
     <td>${data.number ? '№ ' + esc(data.number) : '<span class="muted">—</span>'} ${data.date ? '<span class="muted">от ' + dateRu(data.date) + '</span>' : ''}
       <div class="small muted">${esc(d.file_name || d.subject || '')}</div></td>
@@ -106,7 +106,7 @@ function bindUpload(after) {
     [...files].forEach((f) => fd.append('files', f));
     drop.textContent = 'Загружаю…';
     const r = await api('/api/documents/upload', { method: 'POST', body: fd });
-    toast(`Загружено: ${r.ids.length}. ИИ распознаёт — документы появятся в очереди «На проверку»`);
+    toast(`Загружено: ${r.ids.length}. ${ME.ai_name} распознаёт: документы появятся в очереди «На проверку»`);
     go(VIEW);
   });
   input.onchange = () => send(input.files);
@@ -146,10 +146,11 @@ async function docView(id) {
   <div class="doc">
     <div class="preview">${preview}</div>
     <div>
-      ${d.status === 'processing' || d.status === 'new' ? '<div class="banner">⏳ ИИ распознаёт документ… Страница обновится сама.</div>' : ''}
+      ${d.status === 'processing' || d.status === 'new' ? '<div class="banner">⏳ Идёт распознавание… Страница обновится сама.</div>' : ''}
       ${d.error ? `<div class="issue error"><b>Ошибка:</b> ${esc(d.error)}</div>` : ''}
+      ${data ? lightCard(d) : ''}
       <div class="issues">${(d.issues || []).map((i) => `<div class="issue ${i.level}">${i.level === 'error' ? '⛔' : '⚠️'} ${esc(i.text)}</div>`).join('')}
-        ${data && !(d.issues || []).length ? '<div class="issue ok">✅ Проверки пройдены</div>' : ''}</div>
+        ${data && !d.light && !(d.issues || []).length ? '<div class="issue ok">✅ Проверки пройдены</div>' : ''}</div>
       ${(d.onec || []).map((o) => `<div class="onec-obj">1С: <b>${esc(o.title)}</b> ${o.skipped ? '— пропущен' : `№ ${esc(o.number || '—')} · ${o.posted ? '✅ проведён' : 'не проведён'}`}</div>`).join('')}
       <div class="card">
         <div class="grid">
@@ -190,6 +191,8 @@ async function docView(id) {
     </div>
   </div>`;
   $('#back').onclick = () => history.length > 1 ? go(VIEW_BEFORE || 'queue') : go('queue');
+
+  bindLight(d);
 
   // строки
   const lines = data?.lines?.length ? data.lines : [];
@@ -344,7 +347,7 @@ async function logView() {
 async function todoView() {
   const main = $('#main');
   main.innerHTML = `<div class="top"><h1>Мои дела</h1><div class="grow"></div>
-    <span class="muted small">То, что сделал ИИ и что должен проверить или провести человек</span></div><div id="todo"></div>`;
+    <span class="muted small">То, что сделал ${esc(ME.ai_name)} и что должен проверить или провести человек</span></div><div id="todo"></div>`;
   async function load() {
     const items = await api('/api/todo');
     refreshCounts();
@@ -364,7 +367,7 @@ async function todoView() {
 // ---------- чат с ИИ ----------
 async function chatView() {
   const main = $('#main');
-  main.innerHTML = `<div class="top"><h1>Чат с ИИ</h1><div class="grow"></div><button class="btn" id="chatClear">Очистить</button></div>
+  main.innerHTML = `<div class="top"><h1>Чат с ${esc(ME.ai_name)}</h1><div class="grow"></div><button class="btn" id="chatClear">Очистить</button></div>
     <div class="card chat"><div id="chatLog" class="chat-log"></div>
       <div class="chips" id="chatHints">
         <button class="chip" data-t="Что у меня по делам?">Что у меня по делам?</button>
@@ -405,12 +408,12 @@ async function settingsView() {
     bindPassword(); return;
   }
   S = await api('/api/settings');
-  const tabs = { company: 'Компания', ai: 'ИИ-модель', mail: 'Почта', onec: '1С', rules: 'Правила', users: 'Пользователи', api: 'API' };
+  const tabs = { company: 'Компания', ai: 'ИИ-модель', scan: 'Распознавание', registry: 'Госреестры', ...(ME.modules.mail ? { mail: 'Почта' } : {}), onec: '1С', rules: 'Правила', users: 'Пользователи', modules: 'Модули', api: 'API' };
   $('#main').innerHTML = `<div class="top"><h1>Настройки</h1></div>
     <div class="tabs">${Object.entries(tabs).map(([k, v]) => `<button data-t="${k}" class="${k === TAB ? 'active' : ''}">${v}</button>`).join('')}</div>
     <div id="tab"></div>`;
   $$('.tabs button').forEach((b) => (b.onclick = () => { TAB = b.dataset.t; settingsView(); }));
-  ({ company: tabCompany, ai: tabAI, mail: tabMail, onec: tabOneC, rules: tabRules, users: tabUsers, api: tabApi })[TAB]();
+  ({ company: tabCompany, ai: tabAI, scan: tabScan, registry: tabRegistry, modules: tabModules, mail: tabMail, onec: tabOneC, rules: tabRules, users: tabUsers, api: tabApi })[TAB]();
 }
 
 function form(section, fields) {
@@ -442,7 +445,7 @@ function tabCompany() {
 }
 
 function tabAI() {
-  $('#tab').innerHTML = `<div class="card"><h2>ИИ-модель</h2>
+  $('#tab').innerHTML = `<div class="card"><h2>Модель для ${esc(ME.ai_name)}</h2>
     <p class="hint">По умолчанию — локальная модель через <b>Ollama</b>: документы не покидают компьютер. Установите Ollama с ollama.com и скачайте модели командами<br>
     <code>ollama pull qwen2.5:7b</code> (для текстовых PDF, Excel, писем) и <code>ollama pull qwen2.5vl:7b</code> (для сканов и фото).<br>
     Для слабого компьютера можно указать облачный сервис с OpenAI-совместимым API.</p>
@@ -523,8 +526,7 @@ async function tabOneC() {
 function tabRules() {
   $('#tab').innerHTML = `<div class="card"><h2>Правила</h2>
     ${form('rules', [['default_vat', 'Ставка НДС по умолчанию, %', 'number'], ['knp_default', 'КНП по умолчанию'], ['invoice_due_days', 'Срок оплаты счёта, дней', 'number'],
-      ['invoice_prefix', 'Префикс номера счёта'], ['invoice_next', 'Следующий номер счёта', 'number'],
-      ['auto_approve', 'Одобрять без проверки, если нет ошибок (не рекомендуется)', 'check']])}
+      ['invoice_prefix', 'Префикс номера счёта'], ['invoice_next', 'Следующий номер счёта', 'number']])}
     ${saveBtn('rules')}</div>`;
   $('#save').onclick = guard(() => saveSection('rules'));
 }
@@ -583,9 +585,11 @@ curl -H "Authorization: Bearer ТОКЕН" ${location.origin}/api/v1/documents/I
   $('#logout').onclick = guard(async (e) => { e.preventDefault(); await api('/api/logout', { method: 'POST' }); location.href = '/login'; });
   if (ME.role !== 'admin') $('#navSettings').textContent = 'Мой пароль';
   $$('[data-roles]').forEach((el) => { if (!el.dataset.roles.split(',').includes(ME.role)) el.remove(); });
-  const accounting = ['admin', 'operator'].includes(ME.role), contracts = ['admin', 'sales', 'lawyer'].includes(ME.role);
+  applyModules();
+  const accounting = ['admin', 'operator'].includes(ME.role), contracts = ME.modules.contracts && ['admin', 'sales', 'lawyer'].includes(ME.role);
   if (accounting) setInterval(refreshCounts, 15000);
   if (contracts) { ctCounts(); setInterval(ctCounts, 30000); }
-  if (!accounting) go('ct-list');
+  if (!accounting && !contracts) $('#main').innerHTML = '<div class="empty">Раздел «Договоры» сейчас выключен. Включить его может администратор: Настройки → Модули.</div>';
+  else if (!accounting) go('ct-list');
   else go(ME.company_set ? 'queue' : 'settings');
 })();

@@ -6,7 +6,7 @@
 """
 import re
 
-from . import db, llm
+from . import config, db, llm
 from .schema import INCOMING, KINDS
 
 SENT_INVOICE = "Счёт отправлен клиенту"
@@ -55,7 +55,7 @@ def todo_items() -> list[dict]:
                 note.append(f"ошибок: {errs}")
             if warns:
                 note.append(f"предупреждений: {warns}")
-            it["done_by_ai"] = "ИИ распознал документ" + (f" ({', '.join(note)})" if note else ", замечаний нет")
+            it["done_by_ai"] = f"{config.AI_NAME} распознал документ" + (f" ({', '.join(note)})" if note else ", замечаний нет")
         elif d["status"] == "approved":
             if onec_on:
                 continue  # BuhFlow сам отправит в 1С в ближайшую минуту
@@ -70,7 +70,7 @@ def todo_items() -> list[dict]:
             it["done_by_ai"] = (d.get("error") or "Документ не обработан")[:200]
         else:  # clarify
             it["action"] = "Ждём ответ контрагента"
-            it["done_by_ai"] = "ИИ запросил недостающие данные"
+            it["done_by_ai"] = f"{config.AI_NAME} запросил недостающие данные"
             it["group"] = "wait"
         items.append(it)
 
@@ -143,6 +143,6 @@ def answer(message: str, who: str = "") -> dict:
         try:
             text = llm.chat(hist, todo_summary())
         except llm.AIError as e:
-            text = f"ИИ сейчас недоступен ({e}).\n\n{HELP}"
-    db.chat_add("ai", text, "ИИ", doc_id)
+            text = f"{config.AI_NAME} сейчас недоступен ({e}).\n\n{HELP}"
+    db.chat_add("ai", text, config.AI_NAME, doc_id)
     return {"text": text, "doc_id": doc_id}
