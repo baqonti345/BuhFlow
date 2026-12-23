@@ -10,7 +10,7 @@ import re
 
 import httpx
 
-from . import db
+from . import config, db
 
 PARTY = {
     "type": "object",
@@ -203,7 +203,7 @@ def test_connection() -> dict:
 
 # ---------- свободный чат с помощником ----------
 
-CHAT_SYSTEM = """Ты — ИИ-помощник бухгалтера в программе BuhFlow (Казахстан, 1С:Бухгалтерия для Казахстана).
+CHAT_SYSTEM = """Ты — {name}, ИИ-помощник бухгалтера в программе BuhFlow (Казахстан, 1С:Бухгалтерия для Казахстана).
 BuhFlow распознаёт счета, счёт-фактуры, акты и накладные, проверяет их, после одобрения человеком
 создаёт черновик в 1С (без проведения), а бухгалтер проводит его в 1С сам.
 Отвечай по-русски, коротко и простыми словами. Опирайся на сводку о текущих делах ниже.
@@ -219,12 +219,16 @@ def set_chat_mock(text: str | None) -> None:
     _chat_mock = text
 
 
-def chat(messages: list[dict], context: str) -> str:
-    """Обычный текстовый ответ помощника. messages: [{"role": "user"|"assistant", "content": ...}]."""
+def chat(messages: list[dict], context: str, laws: str = "") -> str:
+    """Обычный текстовый ответ помощника. messages: [{"role": "user"|"assistant", "content": ...}].
+
+    laws — нормы законов под вопрос (skills.prompt)."""
     if _chat_mock is not None:
         return _chat_mock
     cfg = _cfg()
-    system = CHAT_SYSTEM + "\n\nСводка на сейчас:\n" + context
+    system = CHAT_SYSTEM.replace("{name}", getattr(config, "AI_NAME", "Oper AI")) + "\n\nСводка на сейчас:\n" + context
+    if laws:
+        system += "\n\n" + laws
     msgs = [{"role": "system", "content": system}] + messages[-12:]
     timeout = float(cfg.get("timeout") or 300)
     try:
@@ -234,13 +238,13 @@ def chat(messages: list[dict], context: str) -> str:
                 url += "/v1"
             r = httpx.post(url + "/chat/completions", timeout=timeout,
                            headers={"Authorization": f"Bearer {cfg.get('api_key') or 'none'}"},
-                           json={"model": cfg["model"], "temperature": 0.3, "messages": msgs})
+                           json={"model": cfg["model"], "temperature": 0.1 if laws else 0.3, "messages": msgs})
             if r.status_code != 200:
                 raise AIError(f"ИИ-сервис ответил ошибкой {r.status_code}: {r.text[:300]}")
             return r.json()["choices"][0]["message"]["content"].strip()
         r = httpx.post(cfg["url"].rstrip("/") + "/api/chat", timeout=timeout,
                        json={"model": cfg["model"], "stream": False, "messages": msgs,
-                             "options": {"temperature": 0.3, "num_ctx": 8192}})
+                             "options": {"temperature": 0.1 if laws else 0.3, "num_ctx": 12288 if laws else 8192}})
     except httpx.HTTPError as e:
         raise AIError(f"ИИ недоступен: {e}")
     if r.status_code != 200:
